@@ -41,10 +41,14 @@ pub fn kaf(kakma: &[u8; 32], af_id: &[u8]) -> [u8; 32] {
 /// TS 33.535 fixes no more than that; corus writes
 /// `<RID>.<base64 A-TID>@akma.mnc<MNC>.mcc<MCC>.3gppnetwork.org`, with the
 /// A-TID in base64 (RFC 4648 §4), as a B-TID carries its RAND
-/// (TS 33.220 §4.5.2), and a three-digit MNC.
-pub fn a_kid(rid: &str, a_tid: &[u8; 32], mcc: &str, mnc: &str) -> String {
+/// (TS 33.220 §4.5.2), and a three-digit MNC; of an SNPN, with `nid<NID>.`
+/// before the MNC, as in its other domain names (TS 23.003 §28.2).
+pub fn a_kid(rid: &str, a_tid: &[u8; 32], mcc: &str, mnc: &str, nid: Option<&str>) -> String {
+    let nid = nid
+        .map(|nid| format!("nid{}.", nid.to_ascii_lowercase()))
+        .unwrap_or_default();
     let tid = base64::engine::general_purpose::STANDARD.encode(a_tid);
-    format!("{rid}.{tid}@akma.mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org")
+    format!("{rid}.{tid}@akma.{nid}mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org")
 }
 
 /// The routing indicator in an A-KID: what decides the AAnF that holds
@@ -93,7 +97,7 @@ mod tests {
 
     #[test]
     fn a_kids() {
-        let akid = a_kid("0", &[0; 32], "001", "01");
+        let akid = a_kid("0", &[0; 32], "001", "01", None);
         assert_eq!(
             akid,
             "0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@akma.mnc001.mcc001.3gppnetwork.org"

@@ -5,7 +5,7 @@ use bitvec::prelude::*;
 use corus_nas::types::{PlmnId, SNssai, UeSecurityCapability};
 use corus_ngap::*;
 
-use crate::config::Config;
+use crate::config::{Config, GuamiConfig};
 use crate::ue::restrictions::{MobilityRestrictions, ServiceArea};
 
 /// Build a protocol IE container: `ies!(Container, Entry, Value; (ID, CRITICALITY, Variant(value)), …)`.
@@ -46,6 +46,20 @@ pub fn s_nssai(s: &SNssai) -> S_NSSAI {
         sd: s.sd.map(|sd| SD(sd.to_vec())),
         ie_extensions: None,
     }
+}
+
+/// A NID (TS 38.413 §9.3.3.42).
+pub fn nid(nid: &str) -> NID {
+    NID(bits(
+        u64::from_str_radix(nid, 16).expect("configured NIDs are valid"),
+        44,
+    ))
+}
+
+/// Read a NID, in lower case.
+pub fn read_nid(nid: &NID) -> String {
+    let value = nid.0.iter().fold(0u64, |acc, bit| (acc << 1) | u64::from(*bit));
+    format!("{value:011x}")
 }
 
 pub fn guami(config: &Config) -> GUAMI {
@@ -102,7 +116,15 @@ pub fn ng_setup_response(config: &Config, slices: &[SNssai]) -> NGAP_PDU {
                 })
                 .collect(),
         ),
-        ie_extensions: None,
+        ie_extensions: config.guami.nid.as_deref().map(|n| {
+            PLMNSupportItemIE_Extensions(vec![PLMNSupportItemIE_Extensions_Entry {
+                id: ProtocolExtensionID(ID_NPN_SUPPORT),
+                criticality: Criticality(Criticality::REJECT),
+                extension_value: PLMNSupportItemIE_Extensions_EntryExtensionValue::Id_NPN_Support(NPN_Support::SNPN(
+                    nid(n),
+                )),
+            }])
+        }),
     }]);
     let ies = ies!(NGSetupResponseProtocolIEs, NGSetupResponseProtocolIEs_Entry, V;
         (ID_AMF_NAME, REJECT, Id_AMFName(AMFName(config.amf_name.clone()))),
@@ -245,8 +267,10 @@ impl RadioCapability {
 /// area (the serving PLMN alone without restrictions). An allowed area
 /// with no TAC has no list of TACs to give the gNB, which then only
 /// enforces the rest; the gNB takes up to 16 allowed or not allowed TACs.
-pub fn mobility_restriction_list(plmn: &PlmnId, r: &MobilityRestrictions) -> MobilityRestrictionList {
-    let serving = plmn_identity(plmn);
+/// In an SNPN, it has the serving NID, for the gNB to choose cells of that
+/// SNPN for the UE.
+pub fn mobility_restriction_list(network: &GuamiConfig, r: &MobilityRestrictions) -> MobilityRestrictionList {
+    let serving = plmn_identity(&network.plmn());
     let rats = (r.rat_restricted("EUTRA") || r.rat_restricted("NR")).then(|| {
         let mut information = bits(0, 8);
         information.set(0, r.rat_restricted("EUTRA"));
@@ -288,7 +312,20 @@ pub fn mobility_restriction_list(plmn: &PlmnId, r: &MobilityRestrictions) -> Mob
         rat_restrictions: rats,
         forbidden_area_information: forbidden,
         service_area_information: service_area,
-        ie_extensions: None,
+        ie_extensions: network.nid.as_deref().map(|n| {
+            use MobilityRestrictionListIE_Extensions_EntryExtensionValue as V;
+            let serving = SNPN_MobilityInformation {
+                serving_nid: nid(n),
+                ie_extensions: None,
+            };
+            MobilityRestrictionListIE_Extensions(vec![MobilityRestrictionListIE_Extensions_Entry {
+                id: ProtocolExtensionID(ID_NPN_MOBILITY_INFORMATION),
+                criticality: Criticality(Criticality::REJECT),
+                extension_value: V::Id_NPN_MobilityInformation(NPN_MobilityInformation::SNPN_MobilityInformation(
+                    serving,
+                )),
+            }])
+        }),
     }
 }
 
@@ -1281,20 +1318,34 @@ pub fn read_tac(t: &TAC) -> Option<u32> {
 }
 
 /// A HANDOVER REQUIRED's target NG-RAN node as an `NgRanTargetId` (TS
-/// 29.518): its Global gNB ID and the TAI it selected, for the SMFs.
-pub fn target_id(t: &TargetRANNodeID) -> Option<serde_json::Value> {
-    let plmn = |p: PlmnId| serde_json::json!({ "mcc": p.mcc, "mnc": p.mnc });
+/// 29.518): its Global gNB ID and the TAI it selected, for the SMFs; in the
+/// SNPN with `nid`, if given.
+pub fn target_id(t: &TargetRANNodeID, nid: Option<&str>) -> Option<serde_json::Value> {
+    let (plmn, tac) = (
+        read_plmn(&t.selected_tai.plmn_identity)?,
+        read_tac(&t.selected_tai.tac)?,
+    );
     Some(serde_json::json!({
-        "ranNodeId": ran_node_json(&t.global_ran_node_id)?,
-        "tai": {
-            "plmnId": plmn(read_plmn(&t.selected_tai.plmn_identity)?),
-            "tac": format!("{:06x}", read_tac(&t.selected_tai.tac)?),
-        },
+        "ranNodeId": ran_node_json(&t.global_ran_node_id, nid)?,
+        "tai": crate::ue::tai_json(&plmn, tac, nid),
     }))
 }
 
-/// A Global gNB ID as a `GlobalRanNodeId` (TS 29.571).
-pub fn ran_node_json(id: &GlobalRANNodeID) -> Option<serde_json::Value> {
+/// The NID of the SNPN that the source gNB selected for a handover, if it
+/// names one.
+pub fn target_nid(t: &TargetRANNodeID) -> Option<String> {
+    use TargetRANNodeIDIE_Extensions_EntryExtensionValue as V;
+    let entries = t.ie_extensions.iter().flat_map(|e| &e.0);
+    entries
+        .map(|e| match &e.extension_value {
+            V::Id_Selected_Target_SNPN_Identity(nid) => read_nid(nid),
+        })
+        .next()
+}
+
+/// A Global gNB ID as a `GlobalRanNodeId` (TS 29.571), of the SNPN with
+/// `nid`, if given.
+pub fn ran_node_json(id: &GlobalRANNodeID, nid: Option<&str>) -> Option<serde_json::Value> {
     let GlobalRANNodeID::GlobalGNB_ID(gnb) = id else {
         return None;
     };
@@ -1304,10 +1355,14 @@ pub fn ran_node_json(id: &GlobalRANNodeID) -> Option<serde_json::Value> {
     let value = bits.0.iter().fold(0u32, |acc, bit| (acc << 1) | u32::from(*bit));
     let width = if bits.0.len() > 24 { 8 } else { 6 };
     let plmn = read_plmn(&gnb.plmn_identity)?;
-    Some(serde_json::json!({
+    let mut node = serde_json::json!({
         "plmnId": { "mcc": plmn.mcc, "mnc": plmn.mnc },
         "gNbId": { "bitLength": bits.0.len(), "gNBValue": format!("{value:0width$x}") },
-    }))
+    });
+    if let Some(nid) = nid {
+        node["nid"] = nid.into();
+    }
+    Some(node)
 }
 
 /// The [`ran_node_key`] of the gNB an `NgRanTargetId`'s `ranNodeId`
@@ -1344,7 +1399,7 @@ mod tests {
             },
             ie_extensions: None,
         };
-        let json = target_id(&target).unwrap();
+        let json = target_id(&target, None).unwrap();
         assert_eq!(ran_node_key_from_json(&json["ranNodeId"]), ran_node_key(&gnb));
     }
 

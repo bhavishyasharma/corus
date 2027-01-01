@@ -10,6 +10,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use base64::Engine;
+use corus_sbi::interconnect::PlmnDomain;
 use corus_sbi::multipart::{Multipart, NAS, Part};
 use corus_sbi::{Cause, SbiError};
 use corus_sbi_models::{PduSessionCreateData, SmContextCreateData};
@@ -72,11 +73,11 @@ async fn create(
     let data = sm_context_data(&data)?;
     // A V-SMF of another PLMN speaks for its own.
     let serving = &data.serving_network;
-    let (mcc, mnc) = (serving.mcc.to_string(), serving.mnc.to_string());
-    if !corus_sbi::interconnect::speaks_for(&headers, &mcc, &mnc) {
+    let serving = serde_json::to_value(serving).ok().and_then(|n| PlmnDomain::of_json(&n));
+    if !corus_sbi::interconnect::speaks_for(&headers, serving.as_ref()) {
         return Err(SbiError::without_cause(
             StatusCode::FORBIDDEN,
-            format!("the request does not come from PLMN {mcc}-{mnc}"),
+            "the request does not come from the serving network it names",
         ));
     }
     let root = api_root(&headers, &uri);

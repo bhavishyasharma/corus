@@ -36,8 +36,6 @@ use crate::modify::Modifiable;
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct VsData {
     pub n32: VsN32,
-    /// The NID, with `plmnId`, if the SEPP is an SNPN's.
-    pub nid: Option<String>,
     /// More PLMN IDs of the SEPP's PLMN than its `plmnId`.
     pub plmns: Vec<Plmn>,
     pub trust_anchors: Vec<TrustAnchor>,
@@ -119,7 +117,11 @@ impl Function for Sepp {
         let mut vs: VsData = vsdata::read(ctx.function, Self::NF)?;
         let attrs = corus_mns::attributes(ctx.function);
         let sap = host::sbi_sap(ctx.function)?;
-        let own = plmn(attrs.get("plmnId"), vs.nid.take(), "plmnId")?;
+        let own = plmn(
+            attrs.get("plmnId"),
+            vsdata::nid(ctx.function).map(str::to_string),
+            "plmnId",
+        )?;
         let fqdn = attrs.get("fqdn").and_then(Value::as_str).unwrap_or_default();
 
         let mut peers = Vec::new();

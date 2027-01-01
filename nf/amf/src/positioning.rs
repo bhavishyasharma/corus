@@ -148,7 +148,7 @@ pub(crate) async fn nrppa_from_gnb(amf: Arc<Amf>, peer: String, routing: Vec<u8>
         .gnb_info(&peer)
         .and_then(|g| g.key)
         .and_then(|key| corus_ngap::decode_value::<corus_ngap::GlobalRANNodeID>(&key).ok())
-        .and_then(|id| ngap::ran_node_json(&id));
+        .and_then(|id| ngap::ran_node_json(&id, amf.config.guami.nid().as_deref()));
     let mut data = json!({
         "n2NotifySubscriptionId": id,
         "n2InfoContainer": nrppa_container(&nf_id),

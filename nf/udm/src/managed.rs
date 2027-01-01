@@ -3,7 +3,8 @@
 //!
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - `udmInfo`: the subscribers it serves, in its NF profile.
-//! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3).
+//! - The NRF: found from `pLMNInfoList` (TS 23.003 §28.3.2.3); with the NID
+//!   of an SNPN in vendor data (`nid`).
 //! - Vendor data `corus-udm`: a serving SCP, the UDR's and AUSF's
 //!   addresses, the files of the home network private keys for SUCIs
 //!   (`suci`) and of the keys that subscribers' keys are protected with
@@ -55,6 +56,7 @@ impl Function for Udm {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
             },
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
+            nid: vsdata::nid(ctx.function).map(str::to_string),
             udr: vs.udr,
             suci: vs.suci,
             key_protection: vs.key_protection,

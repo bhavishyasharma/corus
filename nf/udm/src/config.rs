@@ -12,6 +12,9 @@ pub struct Config {
     pub sbi: SbiConfig,
     /// The NRF to register with and discover the UDR through.
     pub nrf: Option<NrfConfig>,
+    /// The NID, if the UDM is an SNPN's (ADR 0027): its subscribers are at
+    /// home there, and not in the PLMN with its PLMN ID.
+    pub nid: Option<String>,
     pub udr: UdrConfig,
     pub ausf: AusfConfig,
     /// The subscribers this UDM serves, in its NF profile (`udmInfo`, TS
@@ -76,7 +79,8 @@ impl SdmConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct UecmConfig {
-    /// The visited PLMNs the subscribers may roam into. If given, an AMF
+    /// The visited PLMNs the subscribers may roam into, and the SNPNs, with
+    /// a `nid`, that serve them. If given, an AMF
     /// of any other PLMN than these and the subscriber's home PLMN is
     /// refused with `ROAMING_NOT_ALLOWED`; if not, roaming is not checked.
     pub roaming_partners: Option<Vec<Plmn>>,
@@ -86,13 +90,7 @@ pub struct UecmConfig {
     pub require_authentication: bool,
 }
 
-/// A PLMN ID (TS 23.003 §2.2).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Plmn {
-    pub mcc: String,
-    pub mnc: String,
-}
+pub use corus_sbi::interconnect::Plmn;
 
 /// A home network private key for SUCI de-concealment.
 #[derive(Debug, Clone, Deserialize)]

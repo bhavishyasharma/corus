@@ -87,7 +87,13 @@ impl Ue {
         }
         let nrf = amf.nrf.as_ref()?;
         let amf_id = amf_id(guti);
-        let guami = json!({ "plmnId": { "mcc": guti.plmn.mcc, "mnc": guti.plmn.mnc }, "amfId": amf_id }).to_string();
+        // The 5G-GUTI has no NID: of this SNPN, as there are no equivalent
+        // ones.
+        let mut plmn = json!({ "mcc": guti.plmn.mcc, "mnc": guti.plmn.mnc });
+        if let Some(nid) = g.nid() {
+            plmn["nid"] = json!(nid);
+        }
+        let guami = json!({ "plmnId": plmn, "amfId": amf_id }).to_string();
         let api_root = match nrf
             .discover_api_root_with("AMF", "AMF", "namf-comm", &[("guami", guami)])
             .await

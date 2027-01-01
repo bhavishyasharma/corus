@@ -401,6 +401,7 @@ async fn a_serving_network_the_home_does_not_authorize() {
         plmn_list: vec![corus_ausf::config::Plmn {
             mcc: "999".into(),
             mnc: "99".into(),
+            nid: None,
         }],
         ..Default::default()
     };

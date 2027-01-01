@@ -52,13 +52,12 @@ impl Ue {
         let Some(root) = self.amf.pcf_api_root("npcf-am-policy-control").await else {
             return;
         };
-        let plmn = self.amf.config.guami.plmn();
         let mut request = json!({
             "notificationUri": format!("{}/namf-callback/v1/am-policy/{supi}", self.amf.sbi_api_root()),
             "supi": supi,
             "accessType": "3GPP_ACCESS",
             "ratType": "NR",
-            "servingPlmn": { "mcc": plmn.mcc, "mnc": plmn.mnc },
+            "servingPlmn": self.amf.config.guami.network(),
             "suppFeat": "0",
         });
         if let Some((uplink, downlink)) = self.subscription.as_ref().and_then(|s| s.ue_ambr) {
@@ -141,13 +140,12 @@ impl Ue {
         let Some(root) = self.amf.pcf_api_root("npcf-ue-policy-control").await else {
             return;
         };
-        let plmn = self.amf.config.guami.plmn();
         let request = json!({
             "notificationUri": format!("{}/namf-callback/v1/ue-policy/{supi}", self.amf.sbi_api_root()),
             "supi": supi,
             "accessType": "3GPP_ACCESS",
             "ratType": "NR",
-            "servingPlmn": { "mcc": plmn.mcc, "mnc": plmn.mnc },
+            "servingPlmn": self.amf.config.guami.network(),
             "suppFeat": "0",
         });
         let url = format!("{root}/npcf-ue-policy-control/v1/policies");

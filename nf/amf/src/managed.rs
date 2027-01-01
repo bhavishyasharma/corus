@@ -2,7 +2,8 @@
 //! (TS 28.541) under its `ManagedElement`.
 //!
 //! - AMF name: `managedNFProfile.nfInstanceName`.
-//! - GUAMI: the PLMN of `pLMNInfoList` with `amfIdentifier`.
+//! - GUAMI: the PLMN of `pLMNInfoList` with `amfIdentifier`, and the NID of an
+//!   SNPN in vendor data (`nid`).
 //! - Slices: the S-NSSAIs of `pLMNInfoList`.
 //! - Tracking areas: `amfInfo.taiList`.
 //! - N2: `EP_N2`'s `localAddress`.
@@ -114,6 +115,7 @@ impl Function for Amf {
                 .as_str()
                 .ok_or_else(|| bad("pLMNInfoList", "plmnId.mnc"))?
                 .into(),
+            nid: vsdata::nid(ctx.function).map(str::to_string),
             region_id: id["aMFRegionId"]
                 .as_u64()
                 .and_then(|v| u8::try_from(v).ok())
@@ -241,6 +243,36 @@ mod tests {
 
         let refused = derive_seed_with(Amf, &me, settings(sap.port() + 1)).unwrap_err();
         assert!(refused.to_string().contains("ManagedNFService"), "{refused}");
+    }
+
+    /// The AMF of an SNPN: the NID in vendor data goes with its PLMN ID, and
+    /// names its NRF. There are no home SMFs.
+    #[test]
+    fn of_an_snpn() {
+        use serde_json::json;
+        let derive = |vs_data: Value| {
+            let mut me: Value = serde_json::from_str(include_str!("../../../deploy/test/nrm/amf.json")).unwrap();
+            me["AmfFunction"][0]["VsDataContainer"] = json!([{ "id": "1", "attributes": {
+                "vsDataType": "corus-amf", "vsDataFormatVersion": "corus-amf/1", "vsData": vs_data,
+            } }]);
+            corus_mns::host::derive_seed(Amf, &me, &toml::Table::new())
+        };
+        let config = derive(json!({ "nid": "000007ED9D5" })).unwrap();
+        let network = json!({ "mcc": "001", "mnc": "01", "nid": "000007ed9d5" });
+        assert_eq!(config.guami.network(), network);
+        let nrf = config.nrf.unwrap();
+        assert!(
+            nrf.api_root
+                .ends_with("nrf.5gc.nid000007ed9d5.mnc001.mcc001.3gppnetwork.org"),
+            "{}",
+            nrf.api_root
+        );
+        assert_eq!(nrf.plmns[0].to_string(), "001-01-000007ED9D5");
+
+        assert!(derive(json!({ "nid": "7ED9D5" })).is_err(), "no NID");
+        let home = json!({ "home": [{ "mcc": "999", "mnc": "70", "api-root": "http://h-smf" }] });
+        assert!(derive(json!({ "smf": home.clone() })).is_ok());
+        assert!(derive(json!({ "smf": home, "nid": "000007ed9d5" })).is_err());
     }
 
     /// The benchmark's seed (bench/corus/nrm/amf.json) runs this NF.

@@ -336,6 +336,7 @@ async fn registrations_the_subscription_does_not_allow() {
     config.uecm.roaming_partners = Some(vec![corus_udm::config::Plmn {
         mcc: "002".into(),
         mnc: "02".into(),
+        nid: None,
     }]);
     config.uecm.require_authentication = true;
     let (uecm, client, _stops, store, _) = start_with(config).await;
@@ -404,6 +405,78 @@ async fn registrations_the_subscription_does_not_allow() {
             expected,
             "{supi}"
         );
+    }
+}
+
+/// An SNPN is not the PLMN with its PLMN ID (ADR 0027): to register an AMF
+/// there, it is to be named, and the UE to have authenticated there.
+#[tokio::test]
+async fn the_amf_of_an_snpn() {
+    const NID: &str = "000007ed9d5";
+    let snpn = |nid: &str| corus_udm::config::Plmn {
+        mcc: "001".into(),
+        mnc: "01".into(),
+        nid: Some(nid.into()),
+    };
+    let status = corus_udr::store::Key::new(SUPI, "authentication-status");
+    let authenticated = |network: &str| {
+        json!({
+            "nfInstanceId": "4947a69a-f61b-4bc1-b9da-47c9c5d14b64",
+            "success": true,
+            "timeStamp": "2026-12-25T10:00:00Z",
+            "authType": "5G_AKA",
+            "servingNetworkName": network,
+        })
+    };
+    // Of the PLMN, with the SNPN as a partner or not; and of the SNPN.
+    for (nid, partners, in_plmn, in_snpn) in [
+        (None, vec![], true, false),
+        (None, vec![snpn(NID)], true, true),
+        (None, vec![snpn("000007ed9d6")], true, false),
+        (Some(NID), vec![], false, true),
+    ] {
+        let mut config = Config {
+            nid: nid.map(str::to_string),
+            ..Default::default()
+        };
+        config.uecm.roaming_partners = Some(partners);
+        config.uecm.require_authentication = true;
+        let (uecm, client, _stops, store, _) = start_with(config).await;
+        let url = format!("{uecm}/{SUPI}/registrations/amf-3gpp-access");
+        let register = async |nid: Option<&str>| {
+            let mut plmn = json!({ "mcc": "001", "mnc": "01" });
+            if let Some(nid) = nid {
+                plmn["nid"] = json!(nid);
+            }
+            let registration = json!({
+                "amfInstanceId": "4947a69a-f61b-4bc1-b9da-47c9c5d14b64",
+                "deregCallbackUri": "http://127.0.0.1:1/dereg",
+                "guami": { "plmnId": plmn, "amfId": "010040" },
+                "ratType": "NR",
+            });
+            match client.put::<_, Value>(&url, &registration).await {
+                Ok(_) => "registered".to_string(),
+                Err(corus_sbi::client::ClientError::Problem(p)) => p.cause().unwrap_or_default().to_string(),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let plmns_name = "5G:mnc001.mcc001.3gppnetwork.org";
+        let snpns_name = format!("{plmns_name}:{}", NID.to_ascii_uppercase());
+        for (network, name, other, home) in [
+            (None, plmns_name, snpns_name.as_str(), in_plmn),
+            (Some(NID), snpns_name.as_str(), plmns_name, in_snpn),
+        ] {
+            store.put(&status, authenticated(other)).await.unwrap();
+            let refused = if home {
+                "REAUTHENTICATION_REQUIRED"
+            } else {
+                "ROAMING_NOT_ALLOWED"
+            };
+            assert_eq!(register(network).await, refused, "{nid:?} {network:?}");
+            store.put(&status, authenticated(name)).await.unwrap();
+            let expected = if home { "registered" } else { "ROAMING_NOT_ALLOWED" };
+            assert_eq!(register(network).await, expected, "{nid:?} {network:?}");
+        }
     }
 }
 

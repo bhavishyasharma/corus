@@ -238,6 +238,18 @@ impl std::fmt::Display for ServingNetworkNotAuthorized {
 
 impl std::error::Error for ServingNetworkNotAuthorized {}
 
+/// The home network knows no such subscriber.
+#[derive(Debug)]
+pub(crate) struct NoSubscription;
+
+impl std::fmt::Display for NoSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("404 Not Found USER_NOT_FOUND")
+    }
+}
+
+impl std::error::Error for NoSubscription {}
+
 /// The AUSF's answer to an EAP packet from the UE.
 pub(crate) enum EapAnswer {
     /// Another EAP request for the UE.
@@ -304,9 +316,11 @@ impl Amf {
         }))
     }
 
-    /// `5G:mnc<MNC>.mcc<MCC>.3gppnetwork.org` for the GUAMI's PLMN.
+    /// `5G:mnc<MNC>.mcc<MCC>.3gppnetwork.org` for the GUAMI's PLMN, with
+    /// `:<NID>` for an SNPN.
     pub fn serving_network_name(&self) -> String {
-        corus_crypto::kdf::serving_network_name(&self.config.guami.mcc, &self.config.guami.mnc)
+        let g = &self.config.guami;
+        corus_crypto::kdf::serving_network_name(&g.mcc, &g.mnc, g.nid.as_deref())
     }
 
     fn t3550(&self) -> Duration {
@@ -577,8 +591,9 @@ impl Amf {
 
     /// The SMF for a PDU session (TS 23.501 §6.3.2): configured, or else
     /// discovered through the NRF as one that serves the session's S-NSSAI
-    /// and DNN, in the serving PLMN, where the UE is (TS 29.510
-    /// §6.2.3.2.3.1: `snssais`, `dnn`, `target-plmn-list`, `tai`).
+    /// and DNN, in the serving network, where the UE is (TS 29.510
+    /// §6.2.3.2.3.1: `snssais`, `dnn`, `target-plmn-list` or `target-snpn`,
+    /// `tai`).
     async fn smf_api_root(
         &self,
         s_nssai: &SNssai,
@@ -589,17 +604,19 @@ impl Amf {
             return Ok(root.trim_end_matches('/').to_string());
         }
         let nrf = self.nrf.as_ref().context("no NRF")?;
-        let g = &self.config.guami;
+        let network = self.config.guami.network();
         let mut params = vec![
             ("snssais", json!([ue::snssai_json(s_nssai)]).to_string()),
-            ("target-plmn-list", json!([{ "mcc": g.mcc, "mnc": g.mnc }]).to_string()),
+            match &self.config.guami.nid {
+                Some(_) => ("target-snpn", network.to_string()),
+                None => ("target-plmn-list", json!([network]).to_string()),
+            },
         ];
         if let Some(dnn) = dnn {
             params.push(("dnn", dnn.to_string()));
         }
-        if let Some(ue::Location { tai: (plmn, tac), .. }) = tai {
-            let tai = json!({ "plmnId": { "mcc": plmn.mcc, "mnc": plmn.mnc }, "tac": format!("{tac:06x}") });
-            params.push(("tai", tai.to_string()));
+        if let Some(location) = tai {
+            params.push(("tai", location.tai_json().to_string()));
         }
         nrf.discover_api_root_with("SMF", "AMF", "nsmf-pdusession", &params)
             .await?
@@ -749,7 +766,7 @@ impl Amf {
             .iter()
             .map(|tac| {
                 serde_json::json!({
-                    "tai": { "plmnId": { "mcc": g.mcc, "mnc": g.mnc }, "tac": format!("{tac:06x}") },
+                    "tai": g.tai(*tac),
                     "supportedSnssaiList": slices,
                 })
             })
@@ -1013,8 +1030,9 @@ impl Amf {
     pub(crate) async fn subscription(&self, supi: &str) -> anyhow::Result<Option<ue::subscription::Subscription>> {
         let root = self.udm_api_root(supi).await?;
         let g = &self.config.guami;
-        let plmn = format!("{{\"mcc\":\"{}\",\"mnc\":\"{}\"}}", g.mcc, g.mnc);
-        let plmn: String = plmn
+        let plmn: String = g
+            .network()
+            .to_string()
             .bytes()
             .map(|b| match b {
                 b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),
@@ -1072,6 +1090,7 @@ impl Amf {
                 ClientError::Problem(p) if p.cause() == Some("SERVING_NETWORK_NOT_AUTHORIZED") => {
                     ServingNetworkNotAuthorized.into()
                 }
+                ClientError::Problem(p) if p.cause() == Some("USER_NOT_FOUND") => NoSubscription.into(),
                 e => describe(e),
             })?
             .body
@@ -1196,7 +1215,7 @@ where
 fn guami_json(config: &Config) -> Value {
     let g = &config.guami;
     json!({
-        "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
+        "plmnId": g.network(),
         "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
     })
 }
@@ -1207,7 +1226,6 @@ fn guami_json(config: &Config) -> Value {
 /// address.
 fn amf_info(config: &Config) -> corus_sbi_models::NnrfNfManagementAmfInfo {
     let g = &config.guami;
-    let plmn = json!({ "mcc": g.mcc, "mnc": g.mnc });
     let mut info = json!({
         "amfSetId": format!("{:03x}", g.set_id),
         "amfRegionId": format!("{:02x}", g.region_id),
@@ -1215,11 +1233,7 @@ fn amf_info(config: &Config) -> corus_sbi_models::NnrfNfManagementAmfInfo {
         "amfEvents": events::EVENTS,
     });
     if !config.tacs.is_empty() {
-        info["taiList"] = config
-            .tacs
-            .iter()
-            .map(|tac| json!({ "plmnId": plmn, "tac": format!("{tac:06x}") }))
-            .collect();
+        info["taiList"] = config.tacs.iter().map(|tac| g.tai(*tac)).collect();
     }
     // With an address only: one is required (bound to any, there is none
     // to give).

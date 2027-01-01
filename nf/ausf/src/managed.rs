@@ -1,7 +1,8 @@
 //! The AUSF run from its managed objects (ADR 0006): an `AusfFunction`
 //! (TS 28.541) under its `ManagedElement`.
 //!
-//! - PLMNs: `plmnInfoList`, the serving networks it authenticates for.
+//! - PLMNs: `plmnInfoList`, the serving networks it authenticates for; with
+//!   the NID of an SNPN in vendor data (`nid`).
 //! - SBI: the `sAP` of its `ManagedNFService`s.
 //! - `ausfInfo`: the subscribers it serves, in its NF profile (its
 //!   `nFSrvGroupId` as the profile's `groupId`).
@@ -14,7 +15,7 @@ use corus_mns::host::{self, BoxFuture, Context, Function};
 use corus_mns::{MnsError, attributes, vsdata};
 use serde::Deserialize;
 
-use crate::config::{AanfConfig, Config, HomeNetwork, Plmn, SbiConfig, UdmConfig, UdsfConfig};
+use crate::config::{AanfConfig, Config, Plmn, SbiConfig, UdmConfig, UdsfConfig};
 
 /// `vsData` of the `corus-ausf` container.
 #[derive(Debug, Default, Deserialize)]
@@ -51,8 +52,8 @@ fn ausf_info(info: Option<&serde_json::Value>) -> Result<Option<corus_sbi_models
         .map_err(|e| MnsError::validation(format!("ausfInfo: {e}")))
 }
 
-/// The PLMN IDs of a `plmnInfoList`, each once.
-fn plmns(list: Option<&serde_json::Value>) -> Result<Vec<Plmn>, MnsError> {
+/// The PLMN IDs of a `plmnInfoList`, each once; with `nid` the SNPN's.
+fn plmns(list: Option<&serde_json::Value>, nid: Option<&str>) -> Result<Vec<Plmn>, MnsError> {
     let mut out: Vec<Plmn> = Vec::new();
     for info in list.and_then(serde_json::Value::as_array).into_iter().flatten() {
         let id = &info["plmnId"];
@@ -62,6 +63,7 @@ fn plmns(list: Option<&serde_json::Value>) -> Result<Vec<Plmn>, MnsError> {
         let plmn = Plmn {
             mcc: mcc.to_string(),
             mnc: mnc.to_string(),
+            nid: nid.map(str::to_string),
         };
         if !out.contains(&plmn) {
             out.push(plmn);
@@ -79,7 +81,7 @@ impl Function for Ausf {
         let vs: VsData = vsdata::read(ctx.function, Self::NF)?;
         let sap = host::sbi_sap(ctx.function)?;
         Ok(Config {
-            plmn_list: plmns(attributes(ctx.function).get("plmnInfoList"))?,
+            plmn_list: plmns(attributes(ctx.function).get("plmnInfoList"), vsdata::nid(ctx.function))?,
             roaming_partners: vs.roaming_partners,
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
@@ -87,7 +89,7 @@ impl Function for Ausf {
             nrf: host::nrf_config(ctx, sap.ip(), vs.scp)?,
             udm: vs.udm,
             aanf: vs.aanf,
-            home_network: host::plmn(ctx.function).map(|(mcc, mnc)| HomeNetwork { mcc, mnc }),
+            home_network: host::network(ctx.function),
             auth_context_lifetime: vs.auth_context_lifetime,
             ausf_info: ausf_info(attributes(ctx.function).get("ausfInfo"))?,
             udsf: vs.udsf,
@@ -113,7 +115,8 @@ mod tests {
             config.plmn_list,
             [Plmn {
                 mcc: "001".into(),
-                mnc: "01".into()
+                mnc: "01".into(),
+                nid: None,
             }]
         );
     }

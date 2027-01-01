@@ -256,6 +256,7 @@ async fn home_network(home: &Network, stops: &mut Vec<oneshot::Sender<()>>) -> S
     let partner = |mnc: &str| corus_udm::config::Plmn {
         mcc: "001".into(),
         mnc: mnc.into(),
+        nid: None,
     };
     let udm = corus_udm::Config {
         nrf: Some(home.nrf_config("udm")),
@@ -272,6 +273,7 @@ async fn home_network(home: &Network, stops: &mut Vec<oneshot::Sender<()>>) -> S
         plmn_list: vec![corus_ausf::config::Plmn {
             mcc: "001".into(),
             mnc: "02".into(),
+            nid: None,
         }],
         ..Default::default()
     };

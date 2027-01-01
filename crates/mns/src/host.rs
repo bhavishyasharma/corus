@@ -461,7 +461,9 @@ impl<F: Function> Host<F> {
         // PLMN. Without either, the NF runs without an NRF.
         let nrf_api_root = match &self.settings.nrf_api_root {
             Some(root) => Some(root.clone()),
-            None if F::USES_NRF => plmn(function).map(|(mcc, mnc)| nrf_api_root(&mcc, &mnc)),
+            None if F::USES_NRF => network(function)
+                .and_then(|n| n.domain())
+                .map(|domain| corus_sbi::nrf::nrf_api_root_in(&domain.to_string())),
             None => None,
         };
         self.function.derive(&Context {
@@ -840,14 +842,17 @@ pub fn nrf_config(
         advertise: Some(advertise),
         scp,
         fqdn,
-        plmns: plmns(attrs),
+        plmns: plmns(ctx.function),
     }))
 }
 
 /// The PLMNs a function serves, whichever attribute has them: TS 28.541's
 /// `pLMNInfoList` (its `plmnId`s), `pLMNIdList` or `plmnId`, or the
-/// `plmnList` of the profile an NF without an IOC gives.
-fn plmns(attrs: &serde_json::Map<String, Value>) -> Vec<Plmn> {
+/// `plmnList` of the profile an NF without an IOC gives. With a NID, they
+/// are SNPNs.
+fn plmns(function: &Map<String, Value>) -> Vec<Plmn> {
+    let attrs = crate::attributes(function);
+    let nid = crate::vsdata::nid(function);
     let mut found: Vec<Plmn> = Vec::new();
     for (name, value) in attrs {
         let ids: Vec<&Value> = match name.to_ascii_lowercase().as_str() {
@@ -862,14 +867,27 @@ fn plmns(attrs: &serde_json::Map<String, Value>) -> Vec<Plmn> {
             _ => continue,
         };
         for id in ids {
-            if let Ok(plmn) = serde_json::from_value(id.clone())
-                && !found.contains(&plmn)
-            {
+            let Ok(mut plmn) = serde_json::from_value::<Plmn>(id.clone()) else {
+                continue;
+            };
+            plmn.nid = plmn.nid.or_else(|| nid.map(str::to_string));
+            if !found.contains(&plmn) {
                 found.push(plmn);
             }
         }
     }
     found
+}
+
+/// The PLMN or SNPN of a function: its first PLMN ID, with its NID if it is
+/// an SNPN's.
+pub fn network(function: &Map<String, Value>) -> Option<Plmn> {
+    let (mcc, mnc) = plmn(function)?;
+    Some(Plmn {
+        mcc,
+        mnc,
+        nid: crate::vsdata::nid(function).map(str::to_string),
+    })
 }
 
 /// An NF's `main`: `corus-<nf> --config <bootstrap.toml>`, logging per
@@ -960,18 +978,28 @@ pub fn derive_seed_with<F: Function>(function: F, me: &Value, settings: Settings
 mod tests {
     #[test]
     fn plmns_of_a_function() {
-        let of = |attrs: serde_json::Value| {
-            super::plmns(attrs.as_object().unwrap())
+        let named = |function: serde_json::Value| {
+            super::plmns(function.as_object().unwrap())
                 .iter()
-                .map(|p| format!("{}-{}", p.mcc, p.mnc))
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
         };
+        let of = |attrs: serde_json::Value| named(serde_json::json!({ "attributes": attrs }));
         let a = serde_json::json!({ "mcc": "001", "mnc": "01" });
         let b = serde_json::json!({ "mcc": "999", "mnc": "70" });
         let info = serde_json::json!({ "pLMNInfoList": [{ "plmnId": b }, { "plmnId": a }, { "plmnId": b }] });
         assert_eq!(of(info), ["999-70", "001-01"]);
         assert_eq!(of(serde_json::json!({ "plmnIdList": [a] })), ["001-01"]);
         assert_eq!(of(serde_json::json!({ "plmnId": a, "sBIFqdn": "x" })), ["001-01"]);
+        let snpn = serde_json::json!({
+            "attributes": { "plmnIdList": [b] },
+            "VsDataContainer": [{ "id": "1", "attributes": {
+                "vsDataType": "corus-udm", "vsDataFormatVersion": "corus-udm/1", "vsData": { "nid": "000007ed9d5" },
+            } }],
+        });
+        assert_eq!(named(snpn.clone()), ["999-70-000007ed9d5"]);
+        let network = super::network(snpn.as_object().unwrap()).unwrap();
+        assert_eq!(network.domain().unwrap().to_string(), "nid000007ed9d5.mnc070.mcc999");
     }
 
     #[test]

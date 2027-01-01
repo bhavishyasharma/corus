@@ -23,6 +23,11 @@ use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureS
 
 use crate::tls::{Identity, TlsError};
 
+/// Whether `nid` is a NID: 11 hexadecimal digits (TS 23.003 §12.7).
+pub fn is_nid(nid: &str) -> bool {
+    nid.len() == 11 && nid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A PLMN as its domain names it (TS 23.003 §28.2): `mnc<MNC>.mcc<MCC>`,
 /// the MNC padded to three digits. So 001-01 and 001-001 are the same. An
 /// SNPN has `nid<NID>.` before it, in lower case.
@@ -39,8 +44,7 @@ impl PlmnDomain {
     /// Of an SNPN's ID: a PLMN ID, and a NID of 11 hexadecimal digits (TS
     /// 23.003 §12.7).
     pub fn snpn(mcc: &str, mnc: &str, nid: &str) -> Option<Self> {
-        let is_nid = nid.len() == 11 && nid.bytes().all(|b| b.is_ascii_hexdigit());
-        let plmn = PlmnDomain::new(mcc, mnc).filter(|_| is_nid)?;
+        let plmn = PlmnDomain::new(mcc, mnc).filter(|_| is_nid(nid))?;
         Some(PlmnDomain(format!("nid{}.{}", nid.to_ascii_lowercase(), plmn.0)))
     }
 
@@ -399,16 +403,16 @@ pub fn originating_plmn(value: &str) -> Option<PlmnDomain> {
     parts.next().is_none().then_some(plmn)
 }
 
-/// Whether a request that says it is about PLMN `mcc`-`mnc`'s own NF or
-/// network may: one from another PLMN, by the
+/// Whether a request that says it is about `network`'s own NF or network
+/// may: one from another PLMN or SNPN, by the
 /// `3gpp-Sbi-Originating-Network-Id` that the SEPPs verify, speaks for that
-/// PLMN only.
-pub fn speaks_for(headers: &http::HeaderMap, mcc: &str, mnc: &str) -> bool {
+/// one only. `None` is a network whose ID is none.
+pub fn speaks_for(headers: &http::HeaderMap, network: Option<&PlmnDomain>) -> bool {
     let Some(origin) = headers.get(ORIGINATING_NETWORK_ID) else {
         return true;
     };
     let origin = origin.to_str().ok().and_then(originating_plmn);
-    origin.is_some() && origin == PlmnDomain::new(mcc, mnc)
+    origin.is_some() && origin.as_ref() == network
 }
 
 /// The PLMNs this process's NF serves, as configured ([`serves`]).
@@ -688,12 +692,18 @@ mod tests {
             }
             headers
         };
-        assert!(speaks_for(&from(None), "001", "02"));
-        assert!(speaks_for(&from(Some("001-01")), "001", "01"));
-        assert!(speaks_for(&from(Some("001-001; src: SEPP")), "001", "01"));
-        assert!(!speaks_for(&from(Some("001-01")), "001", "02"));
-        assert!(!speaks_for(&from(Some("nonsense")), "001", "01"));
-        assert!(!speaks_for(&from(Some("nonsense")), "", ""));
+        let of = |mnc: &str| PlmnDomain::new("001", mnc);
+        let speaks = |origin, network: Option<PlmnDomain>| speaks_for(&from(origin), network.as_ref());
+        assert!(speaks(None, of("02")));
+        assert!(speaks(Some("001-01"), of("01")));
+        assert!(speaks(Some("001-001; src: SEPP"), of("01")));
+        assert!(!speaks(Some("001-01"), of("02")));
+        assert!(!speaks(Some("nonsense"), of("01")));
+        assert!(!speaks(Some("nonsense"), None));
+        let snpn = || PlmnDomain::snpn("001", "01", "000007ED9D5");
+        assert!(speaks(Some("001-01-000007ed9d5"), snpn()));
+        assert!(!speaks(Some("001-01"), snpn()), "the PLMN with its PLMN ID");
+        assert!(!speaks(Some("001-01-000007ed9d5"), of("01")));
     }
 
     /// The certificate's PLMNs choose the roots: a partner's CA vouches for

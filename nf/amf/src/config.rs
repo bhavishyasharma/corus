@@ -177,6 +177,9 @@ impl LadnConfig {
 pub struct GuamiConfig {
     pub mcc: String,
     pub mnc: String,
+    /// The NID, if the AMF is an SNPN's, which the PLMN ID and it identify
+    /// (ADR 0027).
+    pub nid: Option<String>,
     pub region_id: u8,
     /// 10 bits.
     pub set_id: u16,
@@ -189,6 +192,7 @@ impl Default for GuamiConfig {
         GuamiConfig {
             mcc: "001".into(),
             mnc: "01".into(),
+            nid: None,
             region_id: 1,
             set_id: 1,
             pointer: 0,
@@ -199,6 +203,26 @@ impl Default for GuamiConfig {
 impl GuamiConfig {
     pub fn plmn(&self) -> PlmnId {
         PlmnId::new(&self.mcc, &self.mnc)
+    }
+
+    /// The NID, in lower case, as it is compared.
+    pub fn nid(&self) -> Option<String> {
+        self.nid.as_deref().map(str::to_ascii_lowercase)
+    }
+
+    /// The AMF's network as a `PlmnIdNid` (TS 29.571): a PLMN ID, with the
+    /// NID if it is an SNPN's.
+    pub fn network(&self) -> serde_json::Value {
+        let mut id = serde_json::json!({ "mcc": self.mcc, "mnc": self.mnc });
+        if let Some(nid) = self.nid() {
+            id["nid"] = nid.into();
+        }
+        id
+    }
+
+    /// A `Tai` (TS 29.571) of the AMF's network.
+    pub fn tai(&self, tac: u32) -> serde_json::Value {
+        crate::ue::tai_json(&self.plmn(), tac, self.nid().as_deref())
     }
 }
 
@@ -444,6 +468,15 @@ impl Config {
             .plmn()
             .encode()
             .map_err(|e| anyhow::anyhow!("GUAMI PLMN: {e}"))?;
+        if let Some(nid) = &self.guami.nid {
+            anyhow::ensure!(
+                corus_sbi::interconnect::is_nid(nid),
+                "GUAMI NID {nid:?}: expected 11 hexadecimal digits"
+            );
+            // TS 23.501 §5.30.2.9.3: a UE in an SNPN does not roam, so its
+            // sessions are the SNPN's.
+            anyhow::ensure!(self.smf.home.is_empty(), "an SNPN's AMF has no home SMFs");
+        }
         anyhow::ensure!(self.guami.set_id < 1024, "AMF set ID must fit 10 bits");
         anyhow::ensure!(self.guami.pointer < 64, "AMF pointer must fit 6 bits");
         anyhow::ensure!(!self.tacs.is_empty(), "configure at least one TAC");

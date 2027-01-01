@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 
+pub use corus_sbi::interconnect::Plmn;
 use corus_sbi::nrf::NrfConfig;
 use serde::Deserialize;
 
@@ -9,11 +10,11 @@ use serde::Deserialize;
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub sbi: SbiConfig,
-    /// The PLMNs the AUSF serves: a SEAF may authenticate only with a
+    /// The PLMNs the AUSF serves, or the SNPNs, with a `nid`: a SEAF may authenticate only with a
     /// serving network name of one of them (TS 33.501 §6.1.2). Empty: any
     /// name is taken, with a warning at start.
     pub plmn_list: Vec<Plmn>,
-    /// The visited PLMNs whose SEAFs may authenticate this network's
+    /// The visited PLMNs, and SNPNs, whose SEAFs may authenticate this network's
     /// subscribers, by way of the SEPP. If not given, any PLMN whose SEPP
     /// is a partner of this one's.
     pub roaming_partners: Option<Vec<Plmn>>,
@@ -22,7 +23,7 @@ pub struct Config {
     pub udm: UdmConfig,
     pub aanf: AanfConfig,
     /// The home network, named in A-KIDs; if unset, the serving network's.
-    pub home_network: Option<HomeNetwork>,
+    pub home_network: Option<Plmn>,
     /// Seconds an authentication waits for the UE's answer (default 300):
     /// an answer after that counts as a failure (TS 33.501 §6.1.3.2 step 11).
     pub auth_context_lifetime: Option<u64>,
@@ -40,14 +41,6 @@ pub struct UdsfConfig {
     /// UDSF is discovered through the NRF; with neither, the state stays
     /// in the worker's memory.
     pub api_root: Option<String>,
-}
-
-/// A PLMN ID (TS 23.003 §2.2).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Plmn {
-    pub mcc: String,
-    pub mnc: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,13 +72,6 @@ pub struct AanfConfig {
     /// A fixed AAnF apiRoot. If unset, the AAnF is discovered through the
     /// NRF.
     pub api_root: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-pub struct HomeNetwork {
-    pub mcc: String,
-    pub mnc: String,
 }
 
 impl Config {

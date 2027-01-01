@@ -76,6 +76,8 @@ mod gmm_cause {
     pub const MESSAGE_TYPE_NOT_COMPATIBLE: u8 = 98;
     pub const PROTOCOL_ERROR: u8 = 111;
     pub const SERVING_NETWORK_NOT_AUTHORIZED: u8 = 73;
+    pub const TEMPORARILY_NOT_AUTHORIZED_FOR_SNPN: u8 = 74;
+    pub const PERMANENTLY_NOT_AUTHORIZED_FOR_SNPN: u8 = 75;
     pub const PAYLOAD_NOT_FORWARDED: u8 = 90;
     pub const DNN_NOT_SUPPORTED_IN_SLICE: u8 = 91;
 }
@@ -222,6 +224,40 @@ pub struct Location {
     pub tai: (corus_nas::types::PlmnId, u32),
     /// The NR cell global ID: its PLMN and 36-bit NR cell identity.
     pub ncgi: (corus_nas::types::PlmnId, u64),
+    /// The NID of both, in lower case, in an SNPN.
+    pub nid: Option<String>,
+}
+
+impl Location {
+    /// As a `Tai` (TS 29.571).
+    pub fn tai_json(&self) -> serde_json::Value {
+        tai_json(&self.tai.0, self.tai.1, self.nid.as_deref())
+    }
+
+    /// As an `Ncgi` (TS 29.571).
+    pub fn ncgi_json(&self) -> serde_json::Value {
+        let (plmn, cell) = &self.ncgi;
+        let mut ncgi = serde_json::json!({
+            "plmnId": { "mcc": plmn.mcc, "mnc": plmn.mnc },
+            "nrCellId": format!("{cell:09x}"),
+        });
+        if let Some(nid) = &self.nid {
+            ncgi["nid"] = nid.as_str().into();
+        }
+        ncgi
+    }
+}
+
+/// A `Tai` (TS 29.571), of an SNPN with `nid`.
+pub(crate) fn tai_json(plmn: &corus_nas::types::PlmnId, tac: u32, nid: Option<&str>) -> serde_json::Value {
+    let mut tai = serde_json::json!({
+        "plmnId": { "mcc": plmn.mcc, "mnc": plmn.mnc },
+        "tac": format!("{tac:06x}"),
+    });
+    if let Some(nid) = nid {
+        tai["nid"] = nid.into();
+    }
+    tai
 }
 
 /// A new N2 connection for a UE in CM-IDLE: its INITIAL UE MESSAGE.
@@ -717,7 +753,12 @@ impl Ue {
             Err(crate::UecmFailure::Refused { status, cause }) => {
                 tracing::warn!(%supi, %status, ?cause, "the UDM refused the UECM registration");
                 match cause.as_deref() {
-                    Some("ROAMING_NOT_ALLOWED") => gmm_cause::PLMN_NOT_ALLOWED,
+                    Some("ROAMING_NOT_ALLOWED") => {
+                        self.not_authorized_for_snpn().unwrap_or(gmm_cause::PLMN_NOT_ALLOWED)
+                    }
+                    Some("USER_NOT_FOUND" | "UNKNOWN_5GS_SUBSCRIPTION") => self
+                        .not_authorized_for_snpn()
+                        .unwrap_or(gmm_cause::FIVEGS_SERVICES_NOT_ALLOWED),
                     // As for the subscription's own restrictions.
                     Some("ACCESS_NOT_ALLOWED") => gmm_cause::N1_MODE_NOT_ALLOWED,
                     Some("RAT_NOT_ALLOWED") => gmm_cause::NO_SUITABLE_CELLS_IN_TRACKING_AREA,
@@ -732,6 +773,22 @@ impl Ue {
         };
         self.reject_registration(cause).await?;
         Err(Abort::Release(cause::unspecified()))
+    }
+
+    /// The REGISTRATION REJECT cause in an SNPN for a UE that has no
+    /// subscription, or whose home network does not authorize the SNPN (TS
+    /// 23.501 §5.30.2.5): #75, so that it does not try again, or #74 if the
+    /// SNPN's ID is not unique (a self-assigned NID, of assignment mode 1, TS
+    /// 23.003 §12.7.1). The causes of a PLMN (#11, #73) mean nothing
+    /// there. `None` in a PLMN.
+    fn not_authorized_for_snpn(&self) -> Option<u8> {
+        self.amf.config.guami.nid.as_deref().map(|nid| {
+            if nid.starts_with('1') {
+                gmm_cause::TEMPORARILY_NOT_AUTHORIZED_FOR_SNPN
+            } else {
+                gmm_cause::PERMANENTLY_NOT_AUTHORIZED_FOR_SNPN
+            }
+        })
     }
 
     /// Purge the deregistered UE's context at the UDM (TS 23.502 §4.5.3);
@@ -1052,9 +1109,16 @@ impl Ue {
                     tracing::warn!(amf_ue_ngap_id = self.amf_ue_ngap_id, error = %e, "authentication at the AUSF failed");
                     // The UE is to look for another network (TS 24.501
                     // §5.5.1.2.5), unless it goes on unauthenticated.
-                    if e.is::<crate::ServingNetworkNotAuthorized>() && !self.unauthenticated_allowed() {
-                        self.reject_registration(gmm_cause::SERVING_NETWORK_NOT_AUTHORIZED)
-                            .await?;
+                    let cause = if e.is::<crate::ServingNetworkNotAuthorized>() {
+                        self.not_authorized_for_snpn()
+                            .or(Some(gmm_cause::SERVING_NETWORK_NOT_AUTHORIZED))
+                    } else if e.is::<crate::NoSubscription>() {
+                        self.not_authorized_for_snpn()
+                    } else {
+                        None
+                    };
+                    if let Some(cause) = cause.filter(|_| !self.unauthenticated_allowed()) {
+                        self.reject_registration(cause).await?;
                     }
                     return Err(Abort::Release(cause::authentication_failure()));
                 }
@@ -1722,10 +1786,14 @@ impl Ue {
     }
 
     /// The Mobility Restriction List for the gNB, if the UE has
-    /// restrictions.
+    /// restrictions, or is in an SNPN.
     fn mobility_restriction_list(&self) -> Option<corus_ngap::MobilityRestrictionList> {
-        let r = self.restrictions().filter(|r| !r.is_empty())?;
-        Some(ngap::mobility_restriction_list(&self.amf.config.guami.plmn(), r))
+        let guami = &self.amf.config.guami;
+        match self.restrictions().filter(|r| !r.is_empty()) {
+            Some(r) => Some(ngap::mobility_restriction_list(guami, r)),
+            None if guami.nid.is_some() => Some(ngap::mobility_restriction_list(guami, &Default::default())),
+            None => None,
+        }
     }
 
     /// The REGISTRATION REJECT cause for a UE that may not register here
@@ -2294,7 +2362,7 @@ impl Ue {
         // New restrictions, or none any more.
         let restrictions = std::mem::take(&mut self.restrictions_due).then(|| {
             let r = self.restrictions().cloned().unwrap_or_default();
-            ngap::mobility_restriction_list(&self.amf.config.guami.plmn(), &r)
+            ngap::mobility_restriction_list(&self.amf.config.guami, &r)
         });
         let pdu = ngap::downlink_nas_transport_with(self.amf_ue_ngap_id, self.ran_ue_ngap_id, nas, restrictions);
         self.send_ngap(&pdu).await

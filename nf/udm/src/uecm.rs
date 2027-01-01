@@ -35,6 +35,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use corus_sbi::features::Features;
+use corus_sbi::interconnect::PlmnDomain;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::{
     Amf3GppAccessRegistrationModification, AmfDeregInfo, NudmUecmAmf3GppAccessRegistration, NudmUecmPeiUpdateInfo,
@@ -475,16 +476,12 @@ fn amf_binding(registration: &Value) -> Option<(String, String)> {
 /// which the SEPPs verify) registers an NF of that PLMN, `plmn`, not of a
 /// third.
 fn from_its_plmn(headers: &HeaderMap, plmn: &Value) -> Result<(), SbiError> {
-    let (mcc, mnc) = (
-        plmn["mcc"].as_str().unwrap_or_default(),
-        plmn["mnc"].as_str().unwrap_or_default(),
-    );
-    if corus_sbi::interconnect::speaks_for(headers, mcc, mnc) {
+    if corus_sbi::interconnect::speaks_for(headers, PlmnDomain::of_json(plmn).as_ref()) {
         return Ok(());
     }
     Err(SbiError::without_cause(
         StatusCode::FORBIDDEN,
-        format!("the request does not come from PLMN {mcc}-{mnc}"),
+        format!("the request does not come from the network {plmn}"),
     ))
 }
 
@@ -505,6 +502,7 @@ async fn admit(udm: &Udm, supi: &str, registration: &Value, used: Features) -> R
         plmn["mcc"].as_str().unwrap_or_default(),
         plmn["mnc"].as_str().unwrap_or_default(),
     );
+    let nid = plmn["nid"].as_str();
     let Some(am) = crate::sdm::whole(udm, supi, Some(plmn), "am-data").await? else {
         // A subscriber, but not to 5GS.
         if udm.udr.authentication_subscription(supi).await?.is_none() {
@@ -519,17 +517,27 @@ async fn admit(udm: &Udm, supi: &str, registration: &Value, used: Features) -> R
         // Of an NAI, the PLMN that its realm names, if it does (TS 23.003
         // §28.2); one with another realm has the home PLMN among the
         // partners.
-        let home = match supi.split_once('-') {
-            Some(("nai", nai)) => nai.rsplit_once('@').is_some_and(|(_, realm)| {
-                format!(".{realm}").ends_with(&format!(".mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org"))
-            }),
-            Some(("imsi", imsi)) => imsi.starts_with(&format!("{mcc}{mnc}")),
-            _ => false,
+        // An SNPN and the PLMN with its PLMN ID are others.
+        let same_nid = |own: Option<&str>| match (own, nid) {
+            (Some(own), Some(nid)) => own.eq_ignore_ascii_case(nid),
+            (own, nid) => own.is_none() && nid.is_none(),
         };
-        if !home && !partners.iter().any(|p| p.mcc == mcc && p.mnc == mnc) {
+        let home = same_nid(udm.config.nid.as_deref())
+            && match supi.split_once('-') {
+                Some(("nai", nai)) => nai.rsplit_once('@').is_some_and(|(_, realm)| {
+                    format!(".{realm}").ends_with(&format!(".mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org"))
+                }),
+                Some(("imsi", imsi)) => imsi.starts_with(&format!("{mcc}{mnc}")),
+                _ => false,
+            };
+        if !home
+            && !partners
+                .iter()
+                .any(|p| p.mcc == mcc && p.mnc == mnc && same_nid(p.nid.as_deref()))
+        {
             return Err(forbidden(
                 "ROAMING_NOT_ALLOWED",
-                format!("{supi} may not roam in PLMN {mcc}-{mnc}"),
+                format!("{supi} may not be served by {plmn}"),
             ));
         }
     }
@@ -555,7 +563,7 @@ async fn admit(udm: &Udm, supi: &str, registration: &Value, used: Features) -> R
         return Err(forbidden("RAT_NOT_ALLOWED", format!("{supi} may not use {rat}")));
     }
     if udm.config.uecm.require_authentication {
-        let network = format!("5G:mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org");
+        let network = corus_crypto::kdf::serving_network_name(mcc, mnc, nid);
         let authenticated = udm
             .udr
             .authentication_status(supi)
@@ -594,6 +602,7 @@ fn same_guami(a: &Value, b: &Value) -> bool {
     ["/plmnId/mcc", "/plmnId/mnc", "/amfId"]
         .iter()
         .all(|at| text(a, at).is_some() && text(a, at) == text(b, at))
+        && text(a, "/plmnId/nid") == text(b, "/plmnId/nid")
 }
 
 /// `Update3GppRegistration` (§5.3.2.4.2): a merge patch of the AMF's

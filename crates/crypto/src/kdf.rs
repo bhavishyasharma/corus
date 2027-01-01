@@ -21,9 +21,13 @@ pub fn kdf(key: &[u8], fc: u8, params: &[&[u8]]) -> [u8; 32] {
 }
 
 /// The serving network name (TS 24.501 §9.12.1, TS 33.501 §6.1.1.4):
-/// `5G:mnc<MNC>.mcc<MCC>.3gppnetwork.org`, with a two-digit MNC padded to three.
-pub fn serving_network_name(mcc: &str, mnc: &str) -> String {
-    format!("5G:mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org")
+/// `5G:mnc<MNC>.mcc<MCC>.3gppnetwork.org`, with a two-digit MNC padded to three;
+/// an SNPN's has `:<NID>` after it, in upper case (TS 33.501 §I.3.2).
+pub fn serving_network_name(mcc: &str, mnc: &str, nid: Option<&str>) -> String {
+    let nid = nid
+        .map(|nid| format!(":{}", nid.to_ascii_uppercase()))
+        .unwrap_or_default();
+    format!("5G:mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org{nid}")
 }
 
 /// K_AUSF from CK ‖ IK (TS 33.501 Annex A.2).
@@ -244,7 +248,17 @@ mod tests {
 
     #[test]
     fn serving_network_names() {
-        assert_eq!(serving_network_name("001", "01"), "5G:mnc001.mcc001.3gppnetwork.org");
-        assert_eq!(serving_network_name("310", "410"), "5G:mnc410.mcc310.3gppnetwork.org");
+        assert_eq!(
+            serving_network_name("001", "01", None),
+            "5G:mnc001.mcc001.3gppnetwork.org"
+        );
+        assert_eq!(
+            serving_network_name("310", "410", None),
+            "5G:mnc410.mcc310.3gppnetwork.org"
+        );
+        assert_eq!(
+            serving_network_name("999", "70", Some("000007ed9d5")),
+            "5G:mnc070.mcc999.3gppnetwork.org:000007ED9D5"
+        );
     }
 }

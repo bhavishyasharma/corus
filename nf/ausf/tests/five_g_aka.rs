@@ -139,6 +139,7 @@ impl Core {
             plmn_list: vec![corus_ausf::config::Plmn {
                 mcc: "001".into(),
                 mnc: "01".into(),
+                nid: None,
             }],
             ..Default::default()
         };
@@ -410,7 +411,7 @@ async fn akma_keys() {
     // The UE's side.
     let kausf = ue_kausf(rand, autn);
     let digits = SUPI.strip_prefix("imsi-").unwrap();
-    let a_kid = akma::a_kid("0", &akma::a_tid(&kausf, digits), "001", "01");
+    let a_kid = akma::a_kid("0", &akma::a_tid(&kausf, digits), "001", "01", None);
     let af_id = akma::af_id("xcap.ims.example.org", &akma::UA_HTTP_DIGEST);
     let kaf = akma::kaf(&akma::kakma(&kausf, digits), &af_id);
 
@@ -478,7 +479,7 @@ async fn no_akma_without_the_subscription() {
         .await
         .unwrap();
     let kausf = ue_kausf(rand, autn);
-    let a_kid = akma::a_kid("0", &akma::a_tid(&kausf, "001010000000001"), "001", "01");
+    let a_kid = akma::a_kid("0", &akma::a_tid(&kausf, "001010000000001"), "001", "01", None);
     let af_id = String::from_utf8(akma::af_id("xcap.ims.example.org", &akma::UA_HTTP_DIGEST)).unwrap();
     let url = format!("{}/retrieve-applicationkey", core.aanf);
     let err = problem(

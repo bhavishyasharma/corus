@@ -90,8 +90,16 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     let ies = &message.protocol_i_es;
                     if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
                         let (target, target_id) = match find_ie!(ies, Ie::Id_TargetID) {
-                            Some(TargetID::TargetRANNodeID(t)) => {
-                                (ngap::ran_node_key(&t.global_ran_node_id), ngap::target_id(t))
+                            // Not to another SNPN: there is none that is
+                            // equivalent to this one.
+                            Some(TargetID::TargetRANNodeID(t))
+                                if ngap::target_nid(t).is_none_or(|nid| Some(nid) == amf.config.guami.nid()) =>
+                            {
+                                let nid = amf.config.guami.nid();
+                                (
+                                    ngap::ran_node_key(&t.global_ran_node_id),
+                                    ngap::target_id(t, nid.as_deref()),
+                                )
                             }
                             _ => (None, None),
                         };
@@ -179,7 +187,8 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     use LocationReportProtocolIEs_EntryValue as Ie;
                     let ies = &message.protocol_i_es;
                     if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID)
-                        && let Some(location) = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location)
+                        && let Some(location) =
+                            find_ie!(ies, Ie::Id_UserLocationInformation).and_then(|uli| uli_location(&amf, uli))
                     {
                         route(&amf, &link, id.0, UeEvent::Located(location)).await;
                     }
@@ -224,7 +233,7 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
                     use HandoverNotifyProtocolIEs_EntryValue as Ie;
                     let ies = &message.protocol_i_es;
                     if let Some(id) = find_ie!(ies, Ie::Id_AMF_UE_NGAP_ID) {
-                        let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location);
+                        let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(|uli| uli_location(&amf, uli));
                         route(&amf, &link, id.0, UeEvent::HandoverNotify(tai)).await;
                     }
                 }
@@ -515,7 +524,8 @@ pub(crate) async fn run(amf: Arc<Amf>, mut association: Association) {
     }
 }
 
-/// Accept the gNB if it broadcasts this AMF's PLMN in a TAC this AMF serves.
+/// Accept the gNB if it broadcasts this AMF's PLMN, or SNPN, in a TAC this
+/// AMF serves.
 fn ng_setup(amf: &Amf, request: &NGSetupRequest, peer: &str) -> NGAP_PDU {
     use NGSetupRequestProtocolIEs_EntryValue as Ie;
     let ies = &request.protocol_i_es;
@@ -532,16 +542,28 @@ fn ng_setup(amf: &Amf, request: &NGSetupRequest, peer: &str) -> NGAP_PDU {
     }
 }
 
-/// The TACs a Supported TA List has in this AMF's PLMN.
+/// The NID of what a gNB broadcasts, if it is an SNPN and no PLMN.
+fn broadcast_nid(item: &BroadcastPLMNItem) -> Option<String> {
+    use BroadcastPLMNItemIE_Extensions_EntryExtensionValue as V;
+    item.ie_extensions
+        .iter()
+        .flat_map(|e| &e.0)
+        .find_map(|e| match &e.extension_value {
+            V::Id_NPN_Support(NPN_Support::SNPN(nid)) => Some(ngap::read_nid(nid)),
+            _ => None,
+        })
+}
+
+/// The TACs a Supported TA List has in this AMF's PLMN or SNPN.
 fn gnb_tacs(amf: &Amf, list: &SupportedTAList) -> Vec<u32> {
-    let plmn = amf.config.guami.plmn();
+    let (plmn, nid) = (amf.config.guami.plmn(), amf.config.guami.nid());
     list.0
         .iter()
         .filter(|ta| {
             ta.broadcast_plmn_list
                 .0
                 .iter()
-                .any(|b| read_plmn(&b.plmn_identity).as_ref() == Some(&plmn))
+                .any(|b| read_plmn(&b.plmn_identity).as_ref() == Some(&plmn) && broadcast_nid(b) == nid)
         })
         .filter_map(|ta| read_tac(&ta.tac))
         .collect()
@@ -694,7 +716,22 @@ async fn initial_ue_message(amf: &Arc<Amf>, link: &Link<'_>, message: InitialUEM
     let ies = &message.protocol_i_es;
     let ran_ue_ngap_id = find_ie!(ies, Ie::Id_RAN_UE_NGAP_ID)?.0;
     let nas = find_ie!(ies, Ie::Id_NAS_PDU)?.0.clone();
-    let tai = find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location);
+    let uli = find_ie!(ies, Ie::Id_UserLocationInformation);
+    // The network that the UE selected: an SNPN by its NID, which gNBs give
+    // since Release 17, or by that of the UE's location.
+    let selected = find_ie!(ies, Ie::Id_SelectedNID)
+        .map(ngap::read_nid)
+        .or_else(|| uli.and_then(uli_nid));
+    let guami = &amf.config.guami;
+    let other_plmn = find_ie!(ies, Ie::Id_SelectedPLMNIdentity)
+        .is_some_and(|p| selected.is_some() && read_plmn(p) != Some(guami.plmn()));
+    if selected != guami.nid() || other_plmn {
+        tracing::warn!(peer = %association.peer, ran_ue_ngap_id, ?selected, "initial UE message for another network");
+        let pdu = ngap::error_indication(None, Some(ran_ue_ngap_id), cause::unknown_plmn());
+        send(&association.tx, N2Out::non_ue(&pdu)).await;
+        return None;
+    }
+    let tai = uli.and_then(|uli| uli_location(amf, uli));
     let returning = returning(amf, &nas, find_ie!(ies, Ie::Id_FiveG_S_TMSI));
     let known = match returning {
         Some(Returning::Service(s) | Returning::Registered(s)) => locate(amf, s).await.map(|e| (s.tmsi, e)),
@@ -740,8 +777,24 @@ async fn initial_ue_message(amf: &Arc<Amf>, link: &Link<'_>, message: InitialUEM
     Some((id, ran_ue_ngap_id))
 }
 
-/// The TAI and cell of an NR user location.
-fn uli_location(uli: &UserLocationInformation) -> Option<crate::ue::Location> {
+/// The NID of an NR user location, if it is in an SNPN.
+fn uli_nid(uli: &UserLocationInformation) -> Option<String> {
+    use UserLocationInformationNRIE_Extensions_EntryExtensionValue as V;
+    let UserLocationInformation::UserLocationInformationNR(nr) = uli else {
+        return None;
+    };
+    nr.ie_extensions
+        .iter()
+        .flat_map(|e| &e.0)
+        .find_map(|e| match &e.extension_value {
+            V::Id_NID(nid) => Some(ngap::read_nid(nid)),
+            _ => None,
+        })
+}
+
+/// The TAI and cell of an NR user location; in the AMF's SNPN, if the gNB
+/// does not say which.
+fn uli_location(amf: &Amf, uli: &UserLocationInformation) -> Option<crate::ue::Location> {
     match uli {
         UserLocationInformation::UserLocationInformationNR(nr) => {
             let cell = nr
@@ -753,6 +806,7 @@ fn uli_location(uli: &UserLocationInformation) -> Option<crate::ue::Location> {
             Some(crate::ue::Location {
                 tai: (read_plmn(&nr.tai.plmn_identity)?, read_tac(&nr.tai.tac)?),
                 ncgi: (read_plmn(&nr.nr_cgi.plmn_identity)?, cell),
+                nid: uli_nid(uli).or_else(|| amf.config.guami.nid()),
             })
         }
         _ => None,
@@ -797,7 +851,7 @@ async fn path_switch_request(amf: &Arc<Amf>, link: &Link<'_>, message: PathSwitc
     let request = PathSwitch {
         ran_ue_ngap_id,
         gnb: association.tx.clone(),
-        tai: find_ie!(ies, Ie::Id_UserLocationInformation).and_then(uli_location),
+        tai: find_ie!(ies, Ie::Id_UserLocationInformation).and_then(|uli| uli_location(amf, uli)),
         sessions,
         failed,
     };

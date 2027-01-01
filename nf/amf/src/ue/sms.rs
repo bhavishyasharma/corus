@@ -51,7 +51,7 @@ impl Ue {
             "amfId": self.amf.nf_instance_id,
             "accessType": "3GPP_ACCESS",
             "guamis": [{
-                "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
+                "plmnId": g.network(),
                 "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
             }],
         });

@@ -18,8 +18,6 @@ use crate::config::{Config, DiscoveryConfig, NfManagementConfig, PartnerNrf, Sbi
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct VsData {
-    /// The NID, with the PLMN IDs of `plmnInfoList`, if the NRF is an SNPN's.
-    pub nid: Option<String>,
     pub nf_management: NfManagementConfig,
     pub discovery: DiscoveryConfig,
     pub partners: Vec<PartnerNrf>,
@@ -55,7 +53,7 @@ impl Function for Nrf {
         let vs: VsData = vsdata::read(ctx.function, Self::NF)?;
         let sap = host::sbi_sap(ctx.function)?;
         let config = Config {
-            plmn_list: plmns(attributes(ctx.function).get("plmnInfoList"), vs.nid.as_deref())?,
+            plmn_list: plmns(attributes(ctx.function).get("plmnInfoList"), vsdata::nid(ctx.function))?,
             sbi: SbiConfig {
                 bind: ctx.listen("sbi", "ManagedNFService", sap)?,
                 api_root: None,

@@ -18,11 +18,21 @@ use crate::config::{Config, Plmn};
 pub use corus_sbi::interconnect::ORIGINATING_NETWORK_ID;
 
 /// The PLMN of a serving network name (`5G:mnc<MNC>.mcc<MCC>.3gppnetwork.org`,
-/// TS 24.501 §9.12.1, with an optional `:<NID>` for an SNPN).
-fn plmn_of(serving_network_name: &str) -> Option<PlmnDomain> {
+/// TS 24.501 §9.12.1), or the SNPN of one with `:<NID>`, in upper case: in
+/// another the keys would be others than the UE's.
+pub(crate) fn plmn_of(serving_network_name: &str) -> Option<PlmnDomain> {
     let name = serving_network_name.strip_prefix("5G:")?;
-    let name = name.split_once(':').map_or(name, |(name, _)| name);
-    name.starts_with("mnc").then(|| PlmnDomain::of_fqdn(name))?
+    let (name, nid) = match name.split_once(':') {
+        Some((name, nid)) => (name, Some(nid)),
+        None => (name, None),
+    };
+    let plmn = name.starts_with("mnc").then(|| PlmnDomain::of_fqdn(name))??;
+    let (mcc, mnc) = plmn.parts();
+    match nid {
+        Some(nid) if nid.bytes().any(|b| b.is_ascii_lowercase()) => None,
+        Some(nid) => PlmnDomain::snpn(mcc, mnc, nid),
+        None => Some(plmn),
+    }
 }
 
 /// The PLMN a request came from, if it says; an error if that is none.
@@ -47,9 +57,7 @@ fn not_authorized(detail: String) -> SbiError {
 }
 
 fn listed(plmns: &[Plmn], plmn: &PlmnDomain) -> bool {
-    plmns
-        .iter()
-        .any(|p| PlmnDomain::new(&p.mcc, &p.mnc).as_ref() == Some(plmn))
+    plmns.iter().any(|p| p.domain().as_ref() == Some(plmn))
 }
 
 /// Check the serving network name: of a PLMN served (none configured: any),
@@ -112,6 +120,14 @@ mod tests {
         Plmn {
             mcc: mcc.into(),
             mnc: mnc.into(),
+            nid: None,
+        }
+    }
+
+    fn snpn(nid: &str) -> Plmn {
+        Plmn {
+            nid: Some(nid.into()),
+            ..plmn("001", "01")
         }
     }
 
@@ -143,9 +159,12 @@ mod tests {
         assert_eq!(plmn_of(SN), PlmnDomain::new("001", "001"));
         assert_eq!(
             plmn_of("5G:mnc456.mcc123.3gppnetwork.org:000007ED9D3"),
-            PlmnDomain::new("123", "456")
+            PlmnDomain::snpn("123", "456", "000007ed9d3")
         );
         for none in [
+            "5G:mnc001.mcc001.3gppnetwork.org:000007ed9d3",
+            "5G:mnc001.mcc001.3gppnetwork.org:7ED9D3",
+            "5G:mnc001.mcc001.3gppnetwork.org:",
             "5G:mnc01.mcc001.3gppnetwork.org",
             "5G:mnc001.mcc001.3gppnetwork.org.evil",
             "5G:evil.mnc001.mcc001.3gppnetwork.org",
@@ -163,6 +182,29 @@ mod tests {
         assert!(check(&served, &none, "5G:mnc260.mcc310.3gppnetwork.org").is_ok());
         assert!(refused(check(&served, &none, VISITED)));
         assert!(check(&serving(&[]), &none, VISITED).is_ok());
+    }
+
+    /// An SNPN's name is its own alone, and not that of the PLMN with its
+    /// PLMN ID.
+    #[test]
+    fn served_snpns() {
+        let none = HeaderMap::new();
+        let name = |nid: &str| format!("{SN}:{nid}");
+        let served = serving(&[snpn("000007ed9d5")]);
+        assert!(check(&served, &none, &name("000007ED9D5")).is_ok());
+        assert!(refused(check(&served, &none, &name("000007ED9D6"))));
+        assert!(refused(check(&served, &none, SN)));
+        assert!(refused(check(
+            &serving(&[plmn("001", "01")]),
+            &none,
+            &name("000007ED9D5")
+        )));
+        // One that comes from an SNPN names that one.
+        let any = serving(&[]);
+        assert!(check(&any, &from("001-01-000007ed9d5"), &name("000007ED9D5")).is_ok());
+        assert!(refused(check(&any, &from("001-01"), &name("000007ED9D5"))));
+        assert!(refused(check(&any, &from("001-01-000007ed9d5"), SN)));
+        assert!(!may_act_on(&from("001-01"), &name("000007ED9D5")).unwrap());
     }
 
     #[test]

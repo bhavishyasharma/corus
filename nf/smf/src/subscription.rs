@@ -345,7 +345,7 @@ impl Smf {
             url.push_str(&format!("&dnn={}", percent(dnn)));
         }
         if let (Some(_), Some(plmn)) = (self.client.home_plmn(supi).await, self.client.plmn()) {
-            let plmn = json!({ "mcc": plmn.mcc, "mnc": plmn.mnc }).to_string();
+            let plmn = json!(plmn).to_string();
             url.push_str(&format!("&plmn-id={}", percent(&plmn)));
         }
         match self.client.get(&url).await {

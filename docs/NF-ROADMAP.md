@@ -334,7 +334,9 @@ When an NF lands, move it to "Done" with the commit, and update
   or another SNPN).
 - **Done (step 6, SNPNs, second part):** the NRF of an SNPN, and discovery
   and access tokens between it and its credentials holder's.
-- **Not yet:** the AMF, AUSF, UDM and SMF in an SNPN (ADR 0027, steps 3–4).
+- **Done (step 6, SNPNs, third part):** the AMF, AUSF, UDM and SMF in an
+  SNPN: its own subscribers register and have sessions.
+- **Not yet:** a credentials holder's UE in an SNPN (ADR 0027, step 4).
 
 ## Analytics
 

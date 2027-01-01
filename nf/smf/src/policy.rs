@@ -56,6 +56,8 @@ pub struct SessionInfo<'a> {
     /// The networks behind the UE (framed routes), which the PCF binds
     /// too.
     pub framed_routes: &'a [corus_pfcp::ies::FramedRoute],
+    /// The serving network (`PlmnIdNid`).
+    pub serving_network: Value,
     /// Where the PCF would notify the SMF of policy changes.
     pub notification_uri: String,
 }
@@ -358,6 +360,7 @@ impl Smf {
             "sliceInfo": slice,
             "accessType": "3GPP_ACCESS",
             "ratType": "NR",
+            "servingNetwork": session.serving_network,
         });
         if let Some(a) = session.ue_ipv4 {
             context["ipv4Address"] = json!(a.to_string());

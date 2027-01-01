@@ -539,6 +539,28 @@ impl Core {
         .await
     }
 
+    /// The core of the SNPN with `nid` and the test PLMN ID (ADR 0027), with
+    /// an SMF: each NF is the SNPN's, and the UDM takes registrations of its
+    /// AMFs alone, once the UE authenticated there.
+    /// The SMF's configuration is changed by `tweak_smf`, if given.
+    pub async fn start_snpn(nid: &'static str, tweak_smf: Option<SmfTweak>) -> Self {
+        Core::start_full_in(
+            Some(nid),
+            "000000000000",
+            6,
+            true,
+            default_profile(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            tweak_smf,
+            None,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn start_full_with(
         sqn: &str,
@@ -553,16 +575,49 @@ impl Core {
         tweak_smf: Option<SmfTweak>,
         tweak_amf: Option<AmfTweak>,
     ) -> Self {
+        Core::start_full_in(
+            None, sqn, t3560, with_smf, profile, pcf, nssf, chf, smsf, udsf, tweak_smf, tweak_amf,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_full_in(
+        nid: Option<&str>,
+        sqn: &str,
+        t3560: u64,
+        with_smf: bool,
+        profile: Profile,
+        pcf: Option<&str>,
+        nssf: Option<&str>,
+        chf: Option<&str>,
+        smsf: Option<&str>,
+        udsf: bool,
+        tweak_smf: Option<SmfTweak>,
+        tweak_amf: Option<AmfTweak>,
+    ) -> Self {
         let mut stops = Vec::new();
         let (l, nrf_root) = listener().await;
-        tokio::spawn(corus_nrf::serve(l, corus_nrf::Config::default(), stopper(&mut stops)));
+        let plmns: Vec<corus_sbi::interconnect::Plmn> = nid
+            .map(|nid| corus_sbi::interconnect::Plmn {
+                mcc: "001".into(),
+                mnc: "01".into(),
+                nid: Some(nid.into()),
+            })
+            .into_iter()
+            .collect();
+        let of_network = corus_nrf::Config {
+            plmn_list: plmns.clone(),
+            ..Default::default()
+        };
+        tokio::spawn(corus_nrf::serve(l, of_network, stopper(&mut stops)));
         let nrf = NrfConfig {
             api_root: nrf_root.clone(),
             nf_instance_id: None,
             advertise: None,
             scp: None,
             fqdn: None,
-            ..Default::default()
+            plmns: plmns.clone(),
         };
 
         let store = SubscriberStore::memory();
@@ -597,6 +652,11 @@ impl Core {
         let (l, _) = listener().await;
         let udm = corus_udm::Config {
             nrf: Some(nrf.clone()),
+            nid: nid.map(str::to_string),
+            uecm: corus_udm::config::UecmConfig {
+                roaming_partners: nid.map(|_| Vec::new()),
+                require_authentication: nid.is_some(),
+            },
             ..Default::default()
         };
         tokio::spawn(corus_udm::serve(l, udm, stopper(&mut stops)));
@@ -606,6 +666,7 @@ impl Core {
         let ausf = corus_ausf::Config {
             nrf: Some(nrf.clone()),
             ausf_info: Some(serde_json::from_value(serde_json::json!({ "routingIndicators": ["0"] })).unwrap()),
+            plmn_list: plmns,
             ..Default::default()
         };
         tokio::spawn(corus_ausf::serve(l, ausf, stopper(&mut stops)));
@@ -716,6 +777,7 @@ impl Core {
             }),
             ..Default::default()
         };
+        config.guami.nid = nid.map(str::to_string);
         config.timers.t3560 = t3560;
         config.timers.t3550 = t3560;
         config.slices.push(corus_amf::config::SliceConfig {
@@ -863,6 +925,7 @@ impl Core {
             location_reporting: None,
             overload: None,
             gnb_id,
+            nid: None,
         }
     }
 }
@@ -894,6 +957,7 @@ impl OtherAmf {
             location_reporting: None,
             overload: None,
             gnb_id,
+            nid: None,
         }
     }
 }
@@ -1320,6 +1384,12 @@ pub fn uli_in_cell(tac: u32, cell: u64) -> UserLocationInformation {
     uli
 }
 
+/// A NID as NGAP has it.
+pub fn nid(nid: &str) -> NID {
+    let value = u64::from_str_radix(nid, 16).unwrap();
+    NID((0..44).rev().map(|i| (value >> i) & 1 == 1).collect())
+}
+
 /// A location in tracking area `tac`.
 pub fn uli_at(tac: u32) -> UserLocationInformation {
     UserLocationInformation::UserLocationInformationNR(UserLocationInformationNR {
@@ -1384,6 +1454,8 @@ pub struct Gnb {
     pub overload: Option<u8>,
     /// The 22-bit gNB ID it sets up with.
     pub gnb_id: u32,
+    /// The NID of the SNPN it serves, if that is no PLMN.
+    pub nid: Option<&'static str>,
 }
 
 /// The gNB ID of [`Core::connect`]'s gNB.
@@ -1484,7 +1556,14 @@ impl Gnb {
                     },
                     ie_extensions: None,
                 }]),
-                ie_extensions: None,
+                ie_extensions: self.nid.map(|n| {
+                    use BroadcastPLMNItemIE_Extensions_EntryExtensionValue as X;
+                    BroadcastPLMNItemIE_Extensions(vec![BroadcastPLMNItemIE_Extensions_Entry {
+                        id: ProtocolExtensionID(ID_NPN_SUPPORT),
+                        criticality: Criticality(Criticality::REJECT),
+                        extension_value: X::Id_NPN_Support(NPN_Support::SNPN(nid(n))),
+                    }])
+                }),
             }]),
             ie_extensions: None,
         }]);
@@ -1509,12 +1588,19 @@ impl Gnb {
 
     pub async fn initial_ue_message(&self, ran_ue_ngap_id: u32, nas: Vec<u8>) {
         use InitialUEMessageProtocolIEs_EntryValue as V;
-        let ies = ies!(InitialUEMessageProtocolIEs, InitialUEMessageProtocolIEs_Entry, V;
+        let mut ies = ies!(InitialUEMessageProtocolIEs, InitialUEMessageProtocolIEs_Entry, V;
             (ID_RAN_UE_NGAP_ID, REJECT, Id_RAN_UE_NGAP_ID(RAN_UE_NGAP_ID(ran_ue_ngap_id))),
             (ID_NAS_PDU, REJECT, Id_NAS_PDU(NAS_PDU(nas))),
             (ID_USER_LOCATION_INFORMATION, REJECT, Id_UserLocationInformation(uli())),
             (ID_RRC_ESTABLISHMENT_CAUSE, IGNORE, Id_RRCEstablishmentCause(RRCEstablishmentCause(RRCEstablishmentCause::MO_SIGNALLING))),
         );
+        if let Some(n) = self.nid {
+            ies.0.push(InitialUEMessageProtocolIEs_Entry {
+                id: ProtocolIE_ID(ID_SELECTED_NID),
+                criticality: Criticality(Criticality::IGNORE),
+                value: V::Id_SelectedNID(nid(n)),
+            });
+        }
         self.send(initiating(
             ID_INITIAL_UE_MESSAGE,
             InitiatingMessageValue::Id_InitialUEMessage(InitialUEMessage { protocol_i_es: ies }),
@@ -1706,6 +1792,8 @@ pub struct Ue {
     pub registration_kind: u8,
     /// The MNC of its home PLMN (MCC 001): 01, the AMF's, unless set.
     pub home_mnc: &'static str,
+    /// The NID of the SNPN that serves it, if that is no PLMN.
+    pub nid: Option<&'static str>,
     /// Its SUPI's user name and realm, if it is an NAI and no IMSI.
     pub nai: Option<(&'static str, &'static str)>,
     /// Its K_AUSF from the last authentication.
@@ -1735,6 +1823,7 @@ impl Ue {
             eap_in_smc: None,
             registration_kind: RegistrationType::INITIAL,
             home_mnc: "01",
+            nid: None,
             nai: None,
             kausf: None,
         }
@@ -1828,7 +1917,7 @@ impl Ue {
         }
         self.sqn_ms = sqn;
 
-        let sn = kdf::serving_network_name("001", "01");
+        let sn = kdf::serving_network_name("001", "01", self.nid);
         let res_star = kdf::res_star(&out.ck, &out.ik, &sn, &rand, &out.res);
         let kausf = kdf::kausf(&out.ck, &out.ik, &sn, &sqn_xor_ak);
         self.kausf = Some(kausf);
@@ -1867,7 +1956,7 @@ impl Ue {
             return response;
         }
         self.sqn_ms = sqn;
-        let sn = kdf::serving_network_name("001", "01");
+        let sn = kdf::serving_network_name("001", "01", self.nid);
         assert_eq!(challenge.network_name, sn, "AT_KDF_INPUT");
         let (ck_p, ik_p) = kdf::ck_ik_prime(&out.ck, &out.ik, &sn, &sqn_xor_ak);
         let keys = aka::Keys::derive(&ik_p, &ck_p, &self.identity());
@@ -2057,6 +2146,7 @@ pub struct FakePcf {
 
 #[derive(Default)]
 struct FakePcfState {
+    created: std::sync::Mutex<Vec<serde_json::Value>>,
     decision: std::sync::Mutex<serde_json::Value>,
     update_answer: std::sync::Mutex<serde_json::Value>,
     updates: std::sync::Mutex<Vec<serde_json::Value>>,
@@ -2081,6 +2171,7 @@ impl FakePcf {
                 post(
                     move |State(s): State<Arc<FakePcfState>>, axum::Json(context): axum::Json<serde_json::Value>| async move {
                         *s.notification_uri.lock().unwrap() = context["notificationUri"].as_str().map(str::to_string);
+                        s.created.lock().unwrap().push(context);
                         let decision = s.decision.lock().unwrap().clone();
                         (
                             http::StatusCode::CREATED,
@@ -2114,6 +2205,11 @@ impl FakePcf {
     /// The decision it answers updates with from now on.
     pub fn answer_updates(&self, decision: serde_json::Value) {
         *self.state.update_answer.lock().unwrap() = decision;
+    }
+
+    /// What the associations were created with (`SmPolicyContextData`).
+    pub fn created(&self) -> Vec<serde_json::Value> {
+        self.state.created.lock().unwrap().clone()
     }
 
     pub fn updates(&self) -> Vec<serde_json::Value> {

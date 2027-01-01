@@ -44,6 +44,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
 use chrono::{DateTime, SecondsFormat, Utc};
+use corus_nas::types::PlmnId;
 use corus_sbi::{Cause, Json, SbiError};
 use corus_sbi_models::AmfCreateEventSubscription;
 use http::{HeaderMap, StatusCode, Uri, header};
@@ -197,17 +198,21 @@ struct Subscription {
     expiry: Option<DateTime<Utc>>,
 }
 
+/// The network of a TAI or NCGI: its PLMN ID, and its NID, in lower case, in
+/// an SNPN.
+type AreaNetwork = (PlmnId, Option<String>);
+
 /// An area of interest (`AmfEventArea`, TS 29.518 §6.2.6.2.16).
 #[derive(Debug, Clone)]
 enum Area {
     /// An LADN of this AMF, by DNN.
     Ladn(String),
     /// Tracking areas and NR cells: the `PresenceInfo` as given, and its
-    /// TAIs and NCGIs (PLMN, TAC or NR cell identity).
+    /// TAIs and NCGIs (PLMN, NID if of an SNPN, TAC or NR cell identity).
     Presence {
         info: Value,
-        tais: Vec<(String, String, u32)>,
-        cells: Vec<(String, String, u64)>,
+        tais: Vec<(AreaNetwork, u32)>,
+        cells: Vec<(AreaNetwork, u64)>,
     },
 }
 
@@ -222,21 +227,19 @@ impl Area {
                 .then(|| Area::Ladn(ladn.to_string()));
         }
         let info = v.get("presenceInfo")?;
-        let plmn = |p: &Value| Some((p["mcc"].as_str()?.to_string(), p["mnc"].as_str()?.to_string()));
+        let network = |of: &Value| {
+            let p = &of["plmnId"];
+            let nid = of["nid"].as_str().map(str::to_ascii_lowercase);
+            Some((PlmnId::new(p["mcc"].as_str()?, p["mnc"].as_str()?), nid))
+        };
         let list = |name: &str| info[name].as_array().cloned().unwrap_or_default();
         let tais = list("trackingAreaList")
             .iter()
-            .map(|t| {
-                let (mcc, mnc) = plmn(&t["plmnId"])?;
-                Some((mcc, mnc, u32::from_str_radix(t["tac"].as_str()?, 16).ok()?))
-            })
+            .map(|t| Some((network(t)?, u32::from_str_radix(t["tac"].as_str()?, 16).ok()?)))
             .collect::<Option<Vec<_>>>()?;
         let cells = list("ncgiList")
             .iter()
-            .map(|c| {
-                let (mcc, mnc) = plmn(&c["plmnId"])?;
-                Some((mcc, mnc, u64::from_str_radix(c["nrCellId"].as_str()?, 16).ok()?))
-            })
+            .map(|c| Some((network(c)?, u64::from_str_radix(c["nrCellId"].as_str()?, 16).ok()?)))
             .collect::<Option<Vec<_>>>()?;
         if tais.is_empty() && cells.is_empty() {
             return None;
@@ -258,13 +261,13 @@ impl Area {
             }
             Area::Presence { tais, cells, .. } => {
                 let l = location?;
-                let same = |mcc: &str, mnc: &str, p: &corus_nas::types::PlmnId| p.mcc == mcc && p.mnc == mnc;
+                let same = |(plmn, nid): &AreaNetwork, at: &PlmnId| plmn == at && *nid == l.nid;
                 let in_tai = tais
                     .iter()
-                    .any(|(mcc, mnc, tac)| same(mcc, mnc, &l.tai.0) && *tac == l.tai.1);
+                    .any(|(network, tac)| same(network, &l.tai.0) && *tac == l.tai.1);
                 let in_cell = cells
                     .iter()
-                    .any(|(mcc, mnc, cell)| same(mcc, mnc, &l.ncgi.0) && *cell == l.ncgi.1);
+                    .any(|(network, cell)| same(network, &l.ncgi.0) && *cell == l.ncgi.1);
                 Some(if in_tai || in_cell { "IN_AREA" } else { "OUT_OF_AREA" })
             }
         }
@@ -551,13 +554,7 @@ fn report(
 
 /// A TS 29.571 `UserLocation` with an `NrLocation`.
 pub(crate) fn user_location(l: &Location) -> Value {
-    let plmn = |p: &corus_nas::types::PlmnId| json!({ "mcc": p.mcc, "mnc": p.mnc });
-    json!({
-        "nrLocation": {
-            "tai": { "plmnId": plmn(&l.tai.0), "tac": format!("{:06x}", l.tai.1) },
-            "ncgi": { "plmnId": plmn(&l.ncgi.0), "nrCellId": format!("{:09x}", l.ncgi.1) },
-        }
-    })
+    json!({ "nrLocation": { "tai": l.tai_json(), "ncgi": l.ncgi_json() } })
 }
 
 pub fn router(amf: Arc<Amf>) -> Router {

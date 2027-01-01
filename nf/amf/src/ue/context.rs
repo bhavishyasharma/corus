@@ -302,6 +302,7 @@ impl Ue {
             amf["location"] = json!({
                 "tai": { "plmnId": plmn_json(&l.tai.0), "tac": l.tai.1 },
                 "ncgi": { "plmnId": plmn_json(&l.ncgi.0), "nrCellId": l.ncgi.1 },
+                "nid": l.nid,
             });
         }
         if let Some(n) = &self.requested_nssai {
@@ -479,6 +480,7 @@ impl Ue {
                     plmn(&location["ncgi"]["plmnId"])?,
                     location["ncgi"]["nrCellId"].as_u64()?,
                 ),
+                nid: location["nid"].as_str().map(str::to_string),
             })
         })();
 

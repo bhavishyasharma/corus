@@ -71,7 +71,7 @@ impl Ue {
             let data = json!({
                 "servingNfId": amf.nf_instance_id,
                 "guami": amf.guami_json(),
-                "servingNetwork": { "mcc": g.mcc, "mnc": g.mnc },
+                "servingNetwork": g.network(),
                 "anType": "3GPP_ACCESS",
                 "smContextStatusUri": format!("{}/namf-callback/v1/sm-context-status/{supi}/{psi}", amf.sbi_api_root()),
             });

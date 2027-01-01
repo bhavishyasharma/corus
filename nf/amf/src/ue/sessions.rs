@@ -360,10 +360,10 @@ impl Ue {
             "sNssai": snssai_json(&s_nssai),
             "servingNfId": amf.nf_instance_id,
             "guami": {
-                "plmnId": { "mcc": g.mcc, "mnc": g.mnc },
+                "plmnId": g.network(),
                 "amfId": format!("{:02x}{:04x}", g.region_id, (g.set_id << 6) | u16::from(g.pointer)),
             },
-            "servingNetwork": { "mcc": g.mcc, "mnc": g.mnc },
+            "servingNetwork": g.network(),
             "requestType": if emergency { "INITIAL_EMERGENCY_REQUEST" } else { "INITIAL_REQUEST" },
             "n1SmMsg": { "contentId": "n1SmMsg" },
             "anType": "3GPP_ACCESS",

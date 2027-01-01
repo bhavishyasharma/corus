@@ -11,16 +11,18 @@ use corus_sbi::{Cause, SbiError};
 use serde_json::{Value, json};
 
 use crate::Ausf;
+use crate::config::Plmn;
 
 impl Ausf {
     pub(crate) async fn register_akma(&self, supi: &str, kausf: &[u8; 32], rid: &str, serving_network_name: &str) {
         // P1 is the IMSI digits, or the NAI (TS 33.501 Annex A.7.0).
         let identity = supi.split_once('-').map_or(supi, |(_, value)| value);
-        let Some((mcc, mnc)) = home_network(&self.config, serving_network_name) else {
+        let Some(home) = home_network(&self.config, serving_network_name) else {
             tracing::warn!(%supi, "no home network to name in the A-KID; AKMA keys not registered");
             return;
         };
-        let a_kid = akma::a_kid(rid, &akma::a_tid(kausf, identity), &mcc, &mnc);
+        let a_tid = akma::a_tid(kausf, identity);
+        let a_kid = akma::a_kid(rid, &a_tid, &home.mcc, &home.mnc, home.nid.as_deref());
         let info = json!({
             "supi": supi,
             "aKId": a_kid,
@@ -65,14 +67,11 @@ impl Ausf {
 
 /// The home network: configured, or else the serving network's (the
 /// UE is at home).
-fn home_network(config: &crate::Config, serving_network_name: &str) -> Option<(String, String)> {
-    if let Some(home) = &config.home_network {
-        return Some((home.mcc.clone(), home.mnc.clone()));
-    }
-    let rest = serving_network_name.strip_prefix("5G:mnc")?;
-    let (mnc, rest) = rest.split_once(".mcc")?;
-    let (mcc, _) = rest.split_once('.')?;
-    Some((mcc.to_string(), mnc.to_string()))
+fn home_network(config: &crate::Config, serving_network_name: &str) -> Option<Plmn> {
+    config
+        .home_network
+        .clone()
+        .or_else(|| Some(crate::serving_network::plmn_of(serving_network_name)?.id()))
 }
 
 #[cfg(test)]
@@ -83,8 +82,12 @@ mod tests {
     fn home_network_from_the_serving_network() {
         let config = crate::Config::default();
         assert_eq!(
-            home_network(&config, "5G:mnc001.mcc001.3gppnetwork.org"),
-            Some(("001".into(), "001".into()))
+            home_network(&config, "5G:mnc001.mcc001.3gppnetwork.org").map(|p| p.to_string()),
+            Some("001-001".into())
+        );
+        assert_eq!(
+            home_network(&config, "5G:mnc001.mcc001.3gppnetwork.org:000007ED9D5").map(|p| p.to_string()),
+            Some("001-001-000007ed9d5".into())
         );
         assert_eq!(home_network(&config, "nonsense"), None);
     }

@@ -549,6 +549,7 @@ pub(crate) async fn establish(smf: &Arc<Smf>, e: Establishing) -> Result<Option<
         ue_ipv6,
         pdu_session_type: crate::policy::pdu_session_type_name(pdu_session_type),
         framed_routes: &framed_routes,
+        serving_network: json!(data.serving_network),
         notification_uri: format!("{}/nsmf-callback/v1/sm-policy-notify/{reference}", root.clone()),
     };
     let mut qos = match pdu_session_type {
