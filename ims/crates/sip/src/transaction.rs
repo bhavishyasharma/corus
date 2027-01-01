@@ -36,7 +36,7 @@ impl Default for Timers {
 
 impl Timers {
     /// 64*T1: Timers B, F, H, J, L and M.
-    fn t64(&self) -> Duration {
+    pub(crate) fn t64(&self) -> Duration {
         self.t1 * 64
     }
 }

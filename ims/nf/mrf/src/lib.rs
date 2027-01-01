@@ -130,7 +130,7 @@ impl Mrf {
                         let mut ok = reply(&request, 200, "OK");
                         ok.headers.push("Contact", format!("<{}>", self.config.name));
                         ok.set_body(Some("application/sdp"), sdp.into_bytes());
-                        server.respond(ok);
+                        server.accept(ok);
                     }
                     None => server.respond(reply(&request, 481, "Call/Transaction Does Not Exist")),
                 }
@@ -262,7 +262,7 @@ impl Mrf {
             }
             Service::Announcement(..) => None,
         };
-        server.respond(ok);
+        server.accept(ok);
         match service {
             Service::Announcement(program, _) => {
                 tracing::info!(%call_id, samples = program.len(), "announcement");

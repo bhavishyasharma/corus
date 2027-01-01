@@ -196,6 +196,95 @@ async fn invite_gets_trying_ringing_ok_and_the_ack_reaches_the_callee() {
     assert_eq!(ack.method, Method::Ack);
 }
 
+/// Timers of a tenth: T1 is 50 ms.
+async fn quick_endpoint() -> (Endpoint, mpsc::Receiver<Inbound>) {
+    let mut config = Config::new("127.0.0.1:0".parse().unwrap());
+    config.timers = corus_sip::transaction::Timers {
+        t1: Duration::from_millis(50),
+        t2: Duration::from_millis(400),
+        t4: Duration::from_millis(500),
+    };
+    Endpoint::bind(config).await.unwrap()
+}
+
+fn ack_for(ok: &corus_sip::Response, to: &Endpoint) -> Request {
+    let mut ack = request("ACK", to);
+    ack.headers.set("Call-ID", ok.call_id().unwrap());
+    ack.headers.set("CSeq", "1 ACK");
+    ack.headers.set("To", ok.headers.get("To").unwrap());
+    ack
+}
+
+#[tokio::test]
+async fn a_user_agent_repeats_its_2xx_until_the_ack() {
+    let (alice, _alice_in) = quick_endpoint().await;
+    let (bob, mut bob_in) = quick_endpoint().await;
+    let mut call = alice.send_request(request("INVITE", &bob), peer(Transport::Udp, &bob));
+    let Inbound::Request(server) = next(&mut bob_in).await else {
+        panic!("expected the INVITE")
+    };
+    let mut ok = server.request().response(200, "OK");
+    ok.headers.set("To", "<sip:bob@example.com>;tag=b1");
+    server.accept(ok.clone());
+    for _ in 0..3 {
+        let ClientEvent::Response(r) = event(&mut call).await else {
+            panic!("expected the 200 again")
+        };
+        assert_eq!(r.status, 200);
+        ok = r;
+    }
+    alice
+        .acknowledge(ack_for(&ok, &bob), &peer(Transport::Udp, &bob))
+        .await
+        .unwrap();
+    assert!(matches!(next(&mut bob_in).await, Inbound::Ack(..)));
+    assert!(
+        timeout(Duration::from_millis(600), call.next()).await.is_err(),
+        "no 200 after the ACK"
+    );
+    assert!(
+        timeout(Duration::from_millis(600), bob_in.recv()).await.is_err(),
+        "nothing more to acknowledge"
+    );
+}
+
+#[tokio::test]
+async fn a_2xx_that_comes_again_gets_its_ack_again() {
+    let (alice, mut alice_in) = quick_endpoint().await;
+    // Bob, whose side loses the first ACK, is a socket.
+    let bob = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let to = Peer::udp(bob.local_addr().unwrap());
+    let mut call = alice.send_request(request("INVITE", &alice), to.clone());
+    let mut buf = [0u8; 4096];
+    let (n, from) = bob.recv_from(&mut buf).await.unwrap();
+    let Message::Request(invite) = Message::parse_datagram(&buf[..n]).unwrap() else {
+        panic!("expected the INVITE")
+    };
+    let mut ok = invite.response(200, "OK");
+    ok.headers.set("To", "<sip:bob@example.com>;tag=b1");
+    let bytes = Message::Response(ok.clone()).to_bytes();
+    bob.send_to(&bytes, from).await.unwrap();
+    assert!(matches!(event(&mut call).await, ClientEvent::Response(r) if r.status == 200));
+    alice.acknowledge(ack_for(&ok, &alice), &to).await.unwrap();
+    let mut acks = Vec::new();
+    for _ in 0..3 {
+        loop {
+            let (n, _) = timeout(Duration::from_secs(5), bob.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            // Not an INVITE sent again before the 200 came.
+            if buf.starts_with(b"ACK ") {
+                acks.push(buf[..n].to_vec());
+                break;
+            }
+        }
+        bob.send_to(&bytes, from).await.unwrap();
+    }
+    assert!(acks.windows(2).all(|w| w[0] == w[1]), "the same ACK each time");
+    assert!(alice_in.try_recv().is_err(), "the TU hears of none of them");
+}
+
 #[tokio::test]
 async fn an_unanswered_request_gets_500_when_the_tu_lets_go() {
     let (alice, _alice_in) = endpoint().await;

@@ -10,7 +10,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use corus_sip::{ClientEvent, Dialog, Endpoint, Headers, Inbound, Message, Method, Peer as SipPeer, Response};
+use corus_sip::{ClientEvent, Dialog, Endpoint, Headers, Inbound, Method, Peer as SipPeer, Response};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -115,7 +115,7 @@ impl Network {
         ));
         let contact = self.contact();
         invite.respond(response(&got, 180, "Ringing", &contact, None));
-        invite.respond(response(&got, 200, "OK", &contact, Some(sdp_at(&self.endpoint))));
+        invite.accept(response(&got, 200, "OK", &contact, Some(sdp_at(&self.endpoint))));
         say("answered");
         loop {
             match timeout(wait, self.inbound.recv()).await {
@@ -183,12 +183,8 @@ impl Network {
         let tokens = self.check("the 200", &ok.headers)?;
         say(&format!("call answered, {tokens} tokens"));
         let mut dialog = Dialog::as_uac(handle.request(), &ok).map_err(|e| e.to_string())?;
-        let mut ack = dialog.request(Method::Ack);
-        ack.headers.push_front("Via", self.endpoint.via_to(&ibcf));
-        self.endpoint
-            .send(&Message::Request(ack), &ibcf)
-            .await
-            .map_err(|e| e.to_string())?;
+        let ack = dialog.request(Method::Ack);
+        self.endpoint.acknowledge(ack, &ibcf).await.map_err(|e| e.to_string())?;
         say("call established");
         tokio::time::sleep(hold).await;
 

@@ -6,6 +6,11 @@
 //! that answers them, ACKs for 2xx responses, and responses that match no
 //! transaction (2xx retransmissions after the INVITE client transaction
 //! has ended).
+//!
+//! A user agent answers an INVITE with [`ServerHandle::accept`] and
+//! acknowledges a 2xx with [`Endpoint::acknowledge`]: 2xx responses and
+//! their ACKs are not the transactions' to repeat, and a proxy only passes
+//! them on, but the two user agents must (§13.3.1.4, §13.2.2.4).
 
 use std::collections::HashMap;
 use std::io;
@@ -13,13 +18,13 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep_until;
 
 use crate::message::{Message, Method, Request, Response};
 use crate::transaction::{ClientOutput, ClientTransaction, ServerOutput, ServerTransaction, State, Timers};
 use crate::transport::{Incoming, Peer, TlsSettings, Transport, Transports, response_addr};
-use crate::typed::{BRANCH_COOKIE, Via};
+use crate::typed::{BRANCH_COOKIE, NameAddr, Via};
 
 /// How many unread inbound items the TU channel holds.
 const INBOUND_QUEUE: usize = 1024;
@@ -113,6 +118,35 @@ struct ServerKey {
     method: Method,
 }
 
+/// The 2xx to an INVITE and its ACK, at the user agents: the dialog and the
+/// CSeq number.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AnswerKey {
+    call_id: String,
+    from_tag: String,
+    to_tag: String,
+    seq: u32,
+}
+
+impl AnswerKey {
+    fn of_request(r: &Request) -> Option<AnswerKey> {
+        AnswerKey::new(r.call_id().ok()?, r.from().ok()?, r.to().ok()?, r.cseq().ok()?.seq)
+    }
+
+    fn of_response(r: &Response) -> Option<AnswerKey> {
+        AnswerKey::new(r.call_id().ok()?, r.from().ok()?, r.to().ok()?, r.cseq().ok()?.seq)
+    }
+
+    fn new(call_id: &str, from: NameAddr, to: NameAddr, seq: u32) -> Option<AnswerKey> {
+        Some(AnswerKey {
+            call_id: call_id.to_owned(),
+            from_tag: from.tag().unwrap_or_default().to_owned(),
+            to_tag: to.tag()?.to_owned(),
+            seq,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     inner: Arc<Inner>,
@@ -127,6 +161,10 @@ struct Inner {
     host: Option<String>,
     clients: Mutex<HashMap<ClientKey, mpsc::UnboundedSender<Response>>>,
     servers: Mutex<HashMap<ServerKey, mpsc::UnboundedSender<Request>>>,
+    /// 2xx responses this user agent sent and that wait for their ACK.
+    accepted: Mutex<HashMap<AnswerKey, oneshot::Sender<()>>>,
+    /// The ACKs this user agent sent, for a 2xx that comes again.
+    acknowledged: Mutex<HashMap<AnswerKey, (Request, Peer)>>,
     inbound: mpsc::Sender<Inbound>,
 }
 
@@ -156,6 +194,8 @@ impl Endpoint {
                 host: config.host,
                 clients: Mutex::default(),
                 servers: Mutex::default(),
+                accepted: Mutex::default(),
+                acknowledged: Mutex::default(),
                 inbound: tx,
             }),
         };
@@ -326,6 +366,59 @@ impl Endpoint {
         self.inner.transports.send(message, peer).await
     }
 
+    /// Acknowledges a 2xx to an INVITE this user agent sent (§13.2.2.4):
+    /// adds the topmost Via, sends the ACK, and sends it again each time
+    /// the 2xx comes again, which is then not passed to the TU.
+    pub async fn acknowledge(&self, mut ack: Request, peer: &Peer) -> io::Result<()> {
+        debug_assert_eq!(ack.method, Method::Ack);
+        ack.headers.push_front("Via", self.via_to(peer));
+        if let Some(key) = AnswerKey::of_request(&ack) {
+            self.inner
+                .acknowledged
+                .lock()
+                .expect("acknowledged")
+                .insert(key.clone(), (ack.clone(), peer.clone()));
+            // The other side repeats its 2xx for 64*T1, and the last may
+            // take a while to arrive.
+            let keep = self.inner.timers.t64() + self.inner.timers.t4;
+            let inner = Arc::downgrade(&self.inner);
+            tokio::spawn(async move {
+                tokio::time::sleep(keep).await;
+                if let Some(inner) = inner.upgrade() {
+                    inner.acknowledged.lock().expect("acknowledged").remove(&key);
+                }
+            });
+        }
+        self.send(&Message::Request(ack), peer).await
+    }
+
+    /// Repeats a 2xx until its ACK comes, at T1 doubling to T2, for 64*T1
+    /// (§13.3.1.4); whatever the transport, as a hop further on may be UDP.
+    async fn repeat_2xx(
+        self,
+        key: AnswerKey,
+        response: Response,
+        responses: mpsc::UnboundedSender<Response>,
+        mut acked: oneshot::Receiver<()>,
+    ) {
+        let timers = self.inner.timers;
+        let end = tokio::time::Instant::now() + timers.t64();
+        let mut interval = timers.t1;
+        loop {
+            tokio::select! {
+                // The ACK, or another 2xx in its place.
+                _ = &mut acked => return,
+                () = tokio::time::sleep(interval) => {}
+            }
+            if tokio::time::Instant::now() >= end || responses.send(response.clone()).is_err() {
+                break;
+            }
+            interval = (interval * 2).min(timers.t2);
+        }
+        self.inner.accepted.lock().expect("accepted").remove(&key);
+        tracing::info!(call_id = key.call_id, "SIP 2xx to an INVITE never acknowledged");
+    }
+
     /// A new Via for a request sent with [`send`](Self::send) over this
     /// transport: the endpoint's sent-by, a new branch and `rport`.
     pub fn via(&self, transport: Transport) -> String {
@@ -364,6 +457,25 @@ impl Endpoint {
             tracing::debug!(from = %peer.addr, "SIP response without a usable Via or CSeq");
             return true;
         };
+        // A 2xx this user agent has acknowledged: the ACK was lost.
+        if key.method == Method::Invite
+            && (200..300).contains(&response.status)
+            && let Some(answer) = AnswerKey::of_response(&response)
+        {
+            let ack = self
+                .inner
+                .acknowledged
+                .lock()
+                .expect("acknowledged")
+                .get(&answer)
+                .cloned();
+            if let Some((ack, to)) = ack {
+                if let Err(e) = self.send(&Message::Request(ack), &to).await {
+                    tracing::debug!(to = %to.addr, error = %e, "SIP ACK not sent again");
+                }
+                return true;
+            }
+        }
         let tx = self.inner.clients.lock().expect("clients").get(&key).cloned();
         match tx {
             Some(tx) if tx.send(response.clone()).is_ok() => true,
@@ -384,6 +496,12 @@ impl Endpoint {
         let Some(key) = server_key(&request) else {
             return true;
         };
+        if request.method == Method::Ack
+            && let Some(answer) = AnswerKey::of_request(&request)
+            && let Some(acked) = self.inner.accepted.lock().expect("accepted").remove(&answer)
+        {
+            let _ = acked.send(());
+        }
         let existing = self.inner.servers.lock().expect("servers").get(&key).cloned();
         if let Some(tx) = existing
             && tx.send(request.clone()).is_ok()
@@ -408,6 +526,7 @@ impl Endpoint {
             request,
             peer,
             responses: tu_tx,
+            endpoint: self.clone(),
         };
         self.inner.inbound.send(Inbound::Request(handle)).await.is_ok()
     }
@@ -568,6 +687,7 @@ pub struct ServerHandle {
     request: Request,
     peer: Peer,
     responses: mpsc::UnboundedSender<Response>,
+    endpoint: Endpoint,
 }
 
 impl ServerHandle {
@@ -584,6 +704,28 @@ impl ServerHandle {
     /// answers 500.
     pub fn respond(&self, response: Response) {
         let _ = self.responses.send(response);
+    }
+
+    /// Answers an INVITE with a 2xx as its user agent (§13.3.1.4): sends
+    /// it, and again until the ACK comes. A proxy passes a 2xx on with
+    /// [`respond`](Self::respond) instead.
+    pub fn accept(&self, response: Response) {
+        debug_assert!(self.request.method == Method::Invite && (200..300).contains(&response.status));
+        if let Some(key) = AnswerKey::of_response(&response) {
+            let (tx, rx) = oneshot::channel();
+            self.endpoint
+                .inner
+                .accepted
+                .lock()
+                .expect("accepted")
+                .insert(key.clone(), tx);
+            tokio::spawn(
+                self.endpoint
+                    .clone()
+                    .repeat_2xx(key, response.clone(), self.responses.clone(), rx),
+            );
+        }
+        self.respond(response);
     }
 }
 

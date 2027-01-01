@@ -14,7 +14,7 @@ use corus_media::session::{Received, RtpReceiver, RtpSender, RtpSocket};
 use corus_media::srtp::{MasterKey, Suite};
 use corus_media::tone::{Tone, share};
 use corus_sip::sdp::{Attribute, Bandwidth, SessionDescription};
-use corus_sip::{ClientEvent, Dialog, Inbound, Message, Method, Request, Response};
+use corus_sip::{ClientEvent, Dialog, Inbound, Method, Request, Response};
 use tokio::time::{Instant, timeout};
 
 use crate::Ue;
@@ -279,13 +279,9 @@ pub async fn conference(
     };
     say(&format!("conference created: {focus}"));
     let mut dialog = Dialog::as_uac(handle.request(), &ok).map_err(|e| e.to_string())?;
-    let mut ack = dialog.request(Method::Ack);
+    let ack = dialog.request(Method::Ack);
     let peer = ue.next_hop();
-    ack.headers.push_front("Via", ue.endpoint.via_to(&peer));
-    ue.endpoint
-        .send(&Message::Request(ack), &peer)
-        .await
-        .map_err(|e| e.to_string())?;
+    ue.endpoint.acknowledge(ack, &peer).await.map_err(|e| e.to_string())?;
     let (mut sender, mut receiver) = secured_media(&socket, &ok.body, key.as_ref())?;
     if key.is_some() {
         say("SRTP with the IMS-AGW (e2ae applied)");

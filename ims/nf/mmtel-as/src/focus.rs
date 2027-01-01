@@ -28,9 +28,7 @@ use std::time::{Duration, Instant};
 
 use corus_cscf::{new_tag, public_identity, reply};
 use corus_sip::ims::{P_ASSERTED_IDENTITY, expires};
-use corus_sip::{
-    ClientEvent, Dialog, Headers, Message, Method, NameAddr, Request, Response, ServerHandle, SipUri, Uri,
-};
+use corus_sip::{ClientEvent, Dialog, Headers, Method, NameAddr, Request, Response, ServerHandle, SipUri, Uri};
 use tokio::time::timeout;
 
 use crate::MmtelAs;
@@ -249,7 +247,7 @@ async fn join(mmtel: &MmtelAs, server: ServerHandle, request: Request, id: Strin
             mrf: Some(mrf),
             answer: sdp,
         });
-    server.respond(ok);
+    server.accept(ok);
     tracing::info!(conference = %uri, participant = who, "joined");
     notify(mmtel, &id, None).await;
 }
@@ -271,7 +269,7 @@ fn reinvite(mmtel: &MmtelAs, server: ServerHandle, request: &Request, id: &str) 
     ok.headers
         .push("Contact", format!("<{}>;isfocus", conference_uri(mmtel, id)));
     ok.set_body(Some("application/sdp"), sdp.into_bytes());
-    server.respond(ok);
+    server.accept(ok);
 }
 
 /// A participant hangs up.
@@ -769,8 +767,7 @@ async fn ack(mmtel: &MmtelAs, dialog: &mut Dialog, sdp: Option<&str>) {
     let Some(peer) = next_hop(mmtel, &ack).await else {
         return;
     };
-    ack.headers.push_front("Via", mmtel.proxy.endpoint().via_to(&peer));
-    if let Err(e) = mmtel.proxy.endpoint().send(&Message::Request(ack), &peer).await {
+    if let Err(e) = mmtel.proxy.endpoint().acknowledge(ack, &peer).await {
         tracing::debug!(error = %e, "ACK not sent");
     }
 }

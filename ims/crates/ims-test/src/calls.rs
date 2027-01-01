@@ -62,7 +62,7 @@ pub async fn answer_with(
     if got.body.is_empty() {
         return answer_offering(ue, invite, &got, wait, tones, say).await;
     }
-    invite.respond(response(&got, 200, "OK", &ue.contact(), Some(sdp(ue))));
+    invite.accept(response(&got, 200, "OK", &ue.contact(), Some(sdp(ue))));
     say("answered");
     // The ACK, then the caller's BYE.
     loop {
@@ -97,7 +97,7 @@ async fn answer_offering(
 ) -> Result<(), String> {
     let socket = audio::socket(ue).await?;
     let offer = audio::offer(&socket)?;
-    invite.respond(response(got, 200, "OK", &ue.contact(), Some(offer)));
+    invite.accept(response(got, 200, "OK", &ue.contact(), Some(offer)));
     say("answered with an offer");
     let ack = loop {
         match timeout(wait, ue.inbound.recv()).await {
@@ -182,13 +182,9 @@ pub async fn call(
     }
     say("call answered");
     let mut dialog = Dialog::as_uac(handle.request(), &ok).map_err(|e| e.to_string())?;
-    let mut ack = dialog.request(Method::Ack);
+    let ack = dialog.request(Method::Ack);
     let peer = ue.next_hop();
-    ack.headers.push_front("Via", ue.endpoint.via_to(&peer));
-    ue.endpoint
-        .send(&Message::Request(ack), &peer)
-        .await
-        .map_err(|e| e.to_string())?;
+    ue.endpoint.acknowledge(ack, &peer).await.map_err(|e| e.to_string())?;
     say("call established");
     tokio::time::sleep(hold).await;
 
