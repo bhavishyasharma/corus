@@ -63,6 +63,7 @@ fn plmn(mnc: &str) -> Plmn {
     Plmn {
         mcc: "001".into(),
         mnc: mnc.into(),
+        nid: None,
     }
 }
 

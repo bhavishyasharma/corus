@@ -222,8 +222,8 @@ impl Ri {
         let fqdn = peer.config.fqdn.trim_end_matches('.');
         let plmn = &sepp.config.plmns[0];
         let mut info = format!(
-            "connect-purpose=n32c;originating-network-id={}-{};sender-fqdn={}",
-            plmn.mcc, plmn.mnc, sepp.config.fqdn
+            "connect-purpose=n32c;originating-network-id={plmn};sender-fqdn={}",
+            sepp.config.fqdn
         );
         for purpose in &peer.config.purposes {
             info.push_str(&format!(";intended-n32-purpose={purpose}"));

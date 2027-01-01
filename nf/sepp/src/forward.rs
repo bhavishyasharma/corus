@@ -12,7 +12,9 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use corus_sbi::client::{ClientError, TARGET_API_ROOT};
+pub use corus_sbi::interconnect::INTERPLMN_PURPOSE;
 use corus_sbi::interconnect::{ORIGINATING_NETWORK_ID, PlmnDomain, originating_plmn};
+use corus_sbi::oauth::network_claim;
 use corus_sbi::server::ClientIdentity;
 use corus_sbi::{Cause, SbiError};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
@@ -31,8 +33,6 @@ use crate::{PeerState, Sepp};
 
 /// The N32-c context of an N32-f request (TS 29.573 §5.3.3.3).
 pub const HANDSHAKE_ID: &str = "3gpp-sbi-n32-handshake-id";
-/// What a request between PLMNs is for (TS 29.500 §5.2.3.3.11).
-pub const INTERPLMN_PURPOSE: &str = "3gpp-sbi-interplmn-purpose";
 
 /// Headers of one hop, not passed on (RFC 9110 §7.6.1), with those set
 /// again for the next.
@@ -252,11 +252,10 @@ fn check_origin(headers: &HeaderMap, plmns: &[PlmnDomain]) -> Result<bool, SbiEr
 /// that `fqdn` chose it if there are several.
 fn origin(plmns: &[Plmn], fqdn: &str) -> Option<String> {
     let first = plmns.first()?;
-    let id = format!("{}-{}", first.mcc, first.mnc);
     Some(if plmns.len() == 1 {
-        id
+        first.to_string()
     } else {
-        format!("{id}; src: SEPP-{fqdn}")
+        format!("{first}; src: SEPP-{fqdn}")
     })
 }
 
@@ -278,8 +277,8 @@ fn check_purpose(headers: &HeaderMap, allowed: &[String]) -> Result<(), SbiError
     ))
 }
 
-/// The consumer's PLMN in the access token, if it names one, must be the
-/// partner's (TS 33.501 §13.4.1.2.2). The producer verifies the token.
+/// The consumer's PLMN or SNPN in the access token, if it names one, must be
+/// the partner's (TS 33.501 §13.4.1.2.2). The producer verifies the token.
 fn check_token(headers: &HeaderMap, plmns: &[PlmnDomain]) -> Result<(), SbiError> {
     let claims = text(headers, "authorization")
         .and_then(|v| v.split_once(' '))
@@ -288,22 +287,18 @@ fn check_token(headers: &HeaderMap, plmns: &[PlmnDomain]) -> Result<(), SbiError
         .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
         .and_then(|payload| serde_json::from_slice::<Value>(&payload).ok())
         .unwrap_or_default();
-    if claims.get("consumerSnpnId").is_some() {
-        return Err(forbidden("SNPNID_MISMATCH", "the access token is an SNPN's NF's"));
+    match network_claim(&claims, "consumer") {
+        Ok(None) => return Ok(()),
+        Ok(Some(network)) if plmns.contains(&network) => return Ok(()),
+        _ => {}
     }
-    let Some(plmn) = claims.get("consumerPlmnId") else {
-        return Ok(());
+    let (cause, id) = match &claims["consumerSnpnId"] {
+        Value::Null => ("PLMNID_MISMATCH", &claims["consumerPlmnId"]),
+        id => ("SNPNID_MISMATCH", id),
     };
-    let domain = PlmnDomain::new(
-        plmn["mcc"].as_str().unwrap_or_default(),
-        plmn["mnc"].as_str().unwrap_or_default(),
-    );
-    if domain.is_some_and(|d| plmns.contains(&d)) {
-        return Ok(());
-    }
     Err(forbidden(
-        "PLMNID_MISMATCH",
-        format!("the access token's consumer is of {plmn}, not the sending SEPP's PLMN"),
+        cause,
+        format!("the access token's consumer is of {id}, not the sending SEPP's network"),
     ))
 }
 
@@ -939,8 +934,14 @@ mod tests {
         let plmn = |mnc: &str| Plmn {
             mcc: "999".into(),
             mnc: mnc.into(),
+            nid: None,
         };
         assert_eq!(origin(&[plmn("70")], "s").unwrap(), "999-70");
+        let snpn = Plmn {
+            nid: Some("000007ed9d5".into()),
+            ..plmn("70")
+        };
+        assert_eq!(origin(&[snpn], "s").unwrap(), "999-70-000007ed9d5");
         assert_eq!(origin(&[plmn("70"), plmn("71")], "s").unwrap(), "999-70; src: SEPP-s");
     }
 
@@ -971,5 +972,10 @@ mod tests {
             "PLMNID_MISMATCH"
         );
         assert_eq!(cause(check(r#"{"consumerSnpnId":{}}"#)), "SNPNID_MISMATCH");
+        assert_eq!(cause(check(r#"{"consumerPlmnId":{}}"#)), "PLMNID_MISMATCH");
+        let of_snpn = r#"{"consumerSnpnId":{"mcc":"999","mnc":"70","nid":"000007ED9D5"}}"#;
+        assert_eq!(cause(check(of_snpn)), "SNPNID_MISMATCH", "the PLMN with its ID");
+        let both = r#"{"consumerPlmnId":{"mcc":"999","mnc":"70"},"consumerSnpnId":{"mcc":"999","mnc":"70","nid":"000007ED9D5"}}"#;
+        assert_eq!(cause(check(both)), "SNPNID_MISMATCH");
     }
 }

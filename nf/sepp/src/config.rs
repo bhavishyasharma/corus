@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, bail, ensure};
 pub use corus_sbi::interconnect::Plmn;
-use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain, is_under};
+use corus_sbi::interconnect::{PlmnAnchors, PlmnDomain, SNPN_INTERCONNECT, is_under};
 use corus_sbi::nrf::NrfConfig;
 use corus_sbi::tls::TlsConfig;
 use corus_sbi::token::PublicKey;
@@ -41,7 +41,8 @@ pub struct Config {
     /// The SEPP's FQDN, on N32 and on the SBI: under its PLMN's domain.
     pub fqdn: String,
     /// The PLMN IDs of the SEPP's one PLMN, the first the one it gives as a
-    /// request's origin.
+    /// request's origin; or, each with a NID, the IDs of its one SNPN (ADR
+    /// 0027). So also a partner's.
     pub plmns: Vec<Plmn>,
     pub sbi: SbiConfig,
     pub n32: N32Config,
@@ -69,7 +70,7 @@ pub fn domains(plmns: &[Plmn]) -> anyhow::Result<Vec<PlmnDomain>> {
         .iter()
         .map(|p| {
             p.domain()
-                .with_context(|| format!("{}-{} is not a PLMN ID", p.mcc, p.mnc))
+                .with_context(|| format!("{p} is not a PLMN's or an SNPN's ID"))
         })
         .collect()
 }
@@ -231,7 +232,9 @@ pub struct Peer {
     /// The PLMN IDs of its PLMN.
     pub plmns: Vec<Plmn>,
     /// What the connection may be used for (TS 29.573 `N32Purpose`).
-    #[serde(default = "default_purposes")]
+    /// Without any, [`DEFAULT_PURPOSES`], or if either is an SNPN,
+    /// `SNPN_INTERCONNECT`: [`Config::with_defaults`].
+    #[serde(default)]
     pub purposes: Vec<String>,
     /// Whether this SEPP starts the handshake; if not it only answers.
     #[serde(default = "yes")]
@@ -294,13 +297,38 @@ fn yes() -> bool {
     true
 }
 
-pub(crate) fn default_purposes() -> Vec<String> {
-    DEFAULT_PURPOSES.map(str::to_string).to_vec()
+/// That `plmns`, `name`'s, are all a PLMN's or all an SNPN's, and that this
+/// can be reached from another network: the self-assigned NIDs (the mode 1,
+/// TS 23.003 §12.7.1) are not unique (TS 23.501 §5.30.2.1, NOTE 3).
+fn check_networks(name: &str, plmns: &[PlmnDomain]) -> anyhow::Result<()> {
+    let snpns = plmns.iter().filter(|p| p.nid().is_some()).count();
+    ensure!(
+        snpns == 0 || snpns == plmns.len(),
+        "{name}: a SEPP is of a PLMN or of an SNPN, not both"
+    );
+    if let Some(p) = plmns.iter().find(|p| p.nid().is_some_and(|n| n.starts_with('1'))) {
+        bail!("{name}: {p} has a self-assigned NID, which may not be unique, and so no N32");
+    }
+    Ok(())
 }
 
 impl Config {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
-        Ok(toml::from_str(text)?)
+        Ok(toml::from_str::<Self>(text)?.with_defaults())
+    }
+
+    /// With the purposes of partners that have none.
+    pub fn with_defaults(mut self) -> Self {
+        let is_snpn = |plmns: &[Plmn]| plmns.iter().any(|p| p.nid.is_some());
+        let own = is_snpn(&self.plmns);
+        for peer in self.peers.iter_mut().filter(|p| p.purposes.is_empty()) {
+            peer.purposes = if own || is_snpn(&peer.plmns) {
+                vec![SNPN_INTERCONNECT.into()]
+            } else {
+                DEFAULT_PURPOSES.map(str::to_string).to_vec()
+            };
+        }
+        self
     }
 
     /// Whether partners' NFs may use `service`.
@@ -349,6 +377,9 @@ impl Config {
     pub fn check(&self) -> anyhow::Result<()> {
         let own = domains(&self.plmns)?;
         ensure!(!own.is_empty(), "the SEPP's PLMN is needed");
+        if !self.peers.is_empty() {
+            check_networks(&self.fqdn, &own)?;
+        }
         let of = |fqdn: &str| {
             corus_sbi::nrf::is_fqdn(fqdn)
                 .then(|| PlmnDomain::of_fqdn(fqdn))
@@ -388,6 +419,12 @@ impl Config {
             let name = &peer.fqdn;
             let plmns = domains(&peer.plmns)?;
             ensure!(!plmns.is_empty(), "{name}: the peer's PLMN is needed");
+            check_networks(name, &plmns)?;
+            // TS 33.501 §I.8.1, NOTE.
+            ensure!(
+                !peer.prins || own[0].nid().is_none() && plmns[0].nid().is_none(),
+                "{name}: PRINS is for roaming intermediaries, which are not between an SNPN and others"
+            );
             match of(name) {
                 Some(plmn) if plmns.contains(&plmn) => {}
                 _ => bail!(
@@ -399,7 +436,6 @@ impl Config {
                 ensure!(!own.contains(plmn), "{name}: {plmn} is this SEPP's own PLMN");
                 ensure!(anchored.contains(plmn), "{name}: {plmn} has no trust anchor");
             }
-            ensure!(!peer.purposes.is_empty(), "{name}: the peer has no purpose");
             let policies = [Some(&peer.modifiable), peer.partner_modifiable.as_ref()];
             for policy in policies.into_iter().flatten() {
                 Rules::configured(policy).map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
@@ -458,6 +494,30 @@ mod tests {
             let bad = GOOD.replace(from, to);
             assert_ne!(bad, GOOD);
             assert!(Config::from_toml(&bad).unwrap().check().is_err(), "{to}");
+        }
+        // An SNPN's partner, by default for that; and what an SNPN may not.
+        let nid = |nid: &str| {
+            GOOD.replacen("mnc001", &format!("nid{nid}.mnc001"), 1).replacen(
+                "mnc = \"01\"",
+                &format!("mnc = \"01\", nid = \"{nid}\""),
+                1,
+            )
+        };
+        let snpn = Config::from_toml(&nid("000007ed9d5")).unwrap();
+        snpn.check().unwrap();
+        assert_eq!(snpn.peers[0].purposes, [SNPN_INTERCONNECT]);
+        for bad in [
+            nid("100007ed9d5"),
+            nid("000007ed9d"),
+            nid("000007ed9d5").replacen(
+                "nid = \"000007ed9d5\" }",
+                "nid = \"000007ed9d5\" }, { mcc = \"001\", mnc = \"01\" }",
+                1,
+            ),
+            format!("{}\nprins = true", nid("000007ed9d5")),
+            GOOD.replacen("mnc = \"01\"", "mnc = \"01\", nid = \"000007ed9d5\"", 1),
+        ] {
+            assert!(Config::from_toml(&bad).unwrap().check().is_err(), "{bad}");
         }
         let unanchored = GOOD.replacen("mnc = \"70\"", "mnc = \"71\"", 1);
         assert!(Config::from_toml(&unanchored).unwrap().check().is_err());

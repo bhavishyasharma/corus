@@ -4,6 +4,10 @@
 //! choose the roots it must chain to. So one partner's CA cannot issue
 //! another partner's certificates. Roaming intermediaries (RIs), which have
 //! no PLMN, have trust anchors of their own, by their operators' domains.
+//!
+//! A stand-alone non-public network (SNPN) is a PLMN ID and a NID, and
+//! another network than the PLMN with that ID (ADR 0027). Here "PLMN" is
+//! either.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -20,7 +24,8 @@ use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureS
 use crate::tls::{Identity, TlsError};
 
 /// A PLMN as its domain names it (TS 23.003 §28.2): `mnc<MNC>.mcc<MCC>`,
-/// the MNC padded to three digits. So 001-01 and 001-001 are the same.
+/// the MNC padded to three digits. So 001-01 and 001-001 are the same. An
+/// SNPN has `nid<NID>.` before it, in lower case.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PlmnDomain(String);
 
@@ -31,25 +36,66 @@ impl PlmnDomain {
         (digits(mcc, &[3]) && digits(mnc, &[2, 3])).then(|| PlmnDomain(format!("mnc{mnc:0>3}.mcc{mcc}")))
     }
 
-    /// Of an FQDN under `mnc<MNC>.mcc<MCC>.3gppnetwork.org`. One of an SNPN
-    /// (`nid<NID>.mnc…`, TS 23.003 §28.18) is not the PLMN's.
+    /// Of an SNPN's ID: a PLMN ID, and a NID of 11 hexadecimal digits (TS
+    /// 23.003 §12.7).
+    pub fn snpn(mcc: &str, mnc: &str, nid: &str) -> Option<Self> {
+        let is_nid = nid.len() == 11 && nid.bytes().all(|b| b.is_ascii_hexdigit());
+        let plmn = PlmnDomain::new(mcc, mnc).filter(|_| is_nid)?;
+        Some(PlmnDomain(format!("nid{}.{}", nid.to_ascii_lowercase(), plmn.0)))
+    }
+
+    /// Of a `PlmnId` or `PlmnIdNid` (TS 29.571).
+    pub fn of_json(id: &serde_json::Value) -> Option<Self> {
+        let (mcc, mnc) = (id["mcc"].as_str()?, id["mnc"].as_str()?);
+        match &id["nid"] {
+            serde_json::Value::Null => PlmnDomain::new(mcc, mnc),
+            nid => PlmnDomain::snpn(mcc, mnc, nid.as_str()?),
+        }
+    }
+
+    /// Of an FQDN under `mnc<MNC>.mcc<MCC>.3gppnetwork.org`, or an SNPN's
+    /// `nid<NID>.mnc…` (TS 23.003 §28.18).
     pub fn of_fqdn(fqdn: &str) -> Option<Self> {
         let fqdn = fqdn.trim_end_matches('.').to_ascii_lowercase();
         let mut labels = fqdn.strip_suffix(".3gppnetwork.org")?.rsplit('.');
         let mcc = labels.next()?.strip_prefix("mcc")?;
         let mnc = labels.next()?.strip_prefix("mnc")?;
-        if mnc.len() != 3 || labels.next().is_some_and(|l| l.starts_with("nid")) {
+        if mnc.len() != 3 {
             return None;
         }
-        PlmnDomain::new(mcc, mnc)
+        match labels.next().and_then(|l| l.strip_prefix("nid")) {
+            Some(nid) => PlmnDomain::snpn(mcc, mnc, nid),
+            None => PlmnDomain::new(mcc, mnc),
+        }
     }
 }
 
 impl PlmnDomain {
     /// The MCC, and the MNC in three digits.
     pub fn parts(&self) -> (&str, &str) {
-        let (mnc, mcc) = self.0.split_once('.').expect("as made in new");
+        let plmn = self.0.split_once(".mnc").map_or(self.0.as_str(), |_| &self.0[15..]);
+        let (mnc, mcc) = plmn.split_once('.').expect("as made in new");
         (&mcc[3..], &mnc[3..])
+    }
+
+    /// The NID, if it is an SNPN.
+    pub fn nid(&self) -> Option<&str> {
+        self.0.strip_prefix("nid").map(|rest| &rest[..11])
+    }
+
+    /// The same as a `PlmnId`, or an SNPN's `PlmnIdNid`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let (mcc, mnc) = self.parts();
+        let mut id = serde_json::json!({ "mcc": mcc, "mnc": mnc });
+        if let Some(nid) = self.nid() {
+            id["nid"] = nid.into();
+        }
+        id
+    }
+
+    /// Whether its PLMN ID is `other`'s, whatever their NIDs.
+    fn has_plmn_id_of(&self, other: &PlmnDomain) -> bool {
+        self.parts() == other.parts()
     }
 }
 
@@ -59,17 +105,31 @@ impl std::fmt::Display for PlmnDomain {
     }
 }
 
-/// A PLMN ID, as configurations give it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+/// A PLMN ID, or with a NID an SNPN's ID, as configurations give it, and
+/// as `PlmnId` and `PlmnIdNid` have it (TS 29.571).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plmn {
     pub mcc: String,
     pub mnc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nid: Option<String>,
 }
 
 impl Plmn {
     pub fn domain(&self) -> Option<PlmnDomain> {
-        PlmnDomain::new(&self.mcc, &self.mnc)
+        match &self.nid {
+            Some(nid) => PlmnDomain::snpn(&self.mcc, &self.mnc, nid),
+            None => PlmnDomain::new(&self.mcc, &self.mnc),
+        }
+    }
+}
+
+/// As `3gpp-Sbi-Originating-Network-Id` has it: `<MCC>-<MNC>[-<NID>]`.
+impl std::fmt::Display for Plmn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}", self.mcc, self.mnc)?;
+        self.nid.iter().try_for_each(|nid| write!(f, "-{nid}"))
     }
 }
 
@@ -302,12 +362,24 @@ impl ClientCertVerifier for PlmnAnchors {
 /// The PLMN a request comes from (TS 29.500 §5.2.3.2.15).
 pub const ORIGINATING_NETWORK_ID: &str = "3gpp-sbi-originating-network-id";
 
-/// The PLMN in a `3gpp-Sbi-Originating-Network-Id`; `None` for an SNPN or
+/// What a request to another PLMN is for (TS 29.500 §5.2.3.3.11).
+pub const INTERPLMN_PURPOSE: &str = "3gpp-sbi-interplmn-purpose";
+
+/// The N32 purpose between an SNPN and another network (TS 29.573
+/// §6.1.5.3.9). It must be named: a request that names none is for roaming
+/// or mobility between PLMNs (TS 29.500 §6.14.3).
+pub const SNPN_INTERCONNECT: &str = "SNPN_INTERCONNECT";
+
+/// The PLMN or SNPN in a `3gpp-Sbi-Originating-Network-Id`; `None` for
 /// anything else.
 pub fn originating_plmn(value: &str) -> Option<PlmnDomain> {
     let id = value.split(';').next()?.trim();
     let mut parts = id.split('-');
-    let plmn = PlmnDomain::new(parts.next()?, parts.next()?)?;
+    let (mcc, mnc) = (parts.next()?, parts.next()?);
+    let plmn = match parts.next() {
+        Some(nid) => PlmnDomain::snpn(mcc, mnc, nid)?,
+        None => PlmnDomain::new(mcc, mnc)?,
+    };
     parts.next().is_none().then_some(plmn)
 }
 
@@ -375,6 +447,7 @@ impl Outside {
                 Plmn {
                     mcc: mcc.to_string(),
                     mnc: mnc.to_string(),
+                    nid: p.nid().map(str::to_string),
                 }
             }
             (None, None) => return Ok(None),
@@ -390,7 +463,14 @@ impl Outside {
 
     /// This NF's PLMN as `3gpp-Sbi-Originating-Network-Id` has it.
     pub(crate) fn origin(&self) -> String {
-        format!("{}-{}", self.plmn.mcc, self.plmn.mnc)
+        self.plmn.to_string()
+    }
+
+    /// What a request to `other` is for, where it must say (TS 29.500
+    /// §6.14.2): `<purpose>: <more>`.
+    pub(crate) fn purpose(&self, other: &PlmnDomain) -> Option<String> {
+        let is_snpns = self.plmn.nid.is_some() || other.nid().is_some();
+        is_snpns.then(|| format!("{SNPN_INTERCONNECT}: {}", self.nf_type))
     }
 
     /// The PLMN `host` names, if it is another.
@@ -423,10 +503,15 @@ impl Outside {
         // A two-digit MNC is padded in the domain, which does not say so.
         let mncs = [mnc.strip_prefix('0'), Some(mnc)];
         for mnc in mncs.into_iter().flatten() {
-            let remote = serde_json::json!({ "mcc": mcc, "mnc": mnc }).to_string();
+            let mut remote = serde_json::json!({ "mcc": mcc, "mnc": mnc });
+            let mut parameter = "remote-plmn-id";
+            if let Some(nid) = plmn.nid() {
+                remote["nid"] = nid.into();
+                parameter = "remote-snpn-id";
+            }
             let found = self
                 .nrf
-                .discover_with("SEPP", &self.nf_type, &[], &[("remote-plmn-id", remote)])
+                .discover_with("SEPP", &self.nf_type, &[], &[(parameter, remote.to_string())])
                 .await;
             match found {
                 Ok(found) => {
@@ -453,12 +538,15 @@ impl Outside {
 /// What the home PLMN of a subscriber may be, if it is none of `own`: a
 /// SUCI names it, and an NAI's realm may (TS 23.003 §28.7.2). An IMSI does
 /// not say whether its MNC has two digits or three, so it gives both; no
-/// two PLMNs' IDs begin alike.
+/// two PLMNs' IDs begin alike. One with the PLMN ID of an SNPN of `own` is
+/// taken as that SNPN's own (TS 23.501 §6.3.4, NOTE 3).
 fn homes(own: &[PlmnDomain], supi_or_suci: &str) -> Vec<PlmnDomain> {
     let not_own = |plmn: Option<PlmnDomain>| plmn.filter(|p| !own.contains(p)).into_iter().collect();
     if let Some(suci) = crate::suci::Suci::parse(supi_or_suci) {
         return not_own(match suci.home_network.split_once('-') {
-            Some((mcc, mnc)) if suci.supi_type == 0 => PlmnDomain::new(mcc, mnc),
+            Some((mcc, mnc)) if suci.supi_type == 0 => {
+                PlmnDomain::new(mcc, mnc).filter(|p| !own.iter().any(|o| o.has_plmn_id_of(p)))
+            }
             _ => PlmnDomain::of_fqdn(suci.home_network),
         });
     }
@@ -501,7 +589,9 @@ mod tests {
             "nrf.example.org",
             "nrf.5gc.mnc01.mcc001.3gppnetwork.org",
             "mnc001.mcc001.3gppnetwork.org.example.org",
-            "sepp.5gc.nid000007ed9d5.mnc001.mcc001.3gppnetwork.org",
+            "sepp.5gc.nid000007ed9d.mnc001.mcc001.3gppnetwork.org",
+            "sepp.5gc.nid000007ed9dx.mnc001.mcc001.3gppnetwork.org",
+            "sepp.5gc.nid.mnc001.mcc001.3gppnetwork.org",
             "evilmnc001.mcc001.3gppnetwork.org",
             "10.0.0.1",
         ] {
@@ -509,6 +599,76 @@ mod tests {
         }
         assert_eq!(PlmnDomain::new("1", "01"), None);
         assert_eq!(PlmnDomain::new("001", "x1"), None);
+    }
+
+    /// An SNPN is neither the PLMN with its PLMN ID nor another SNPN with
+    /// it.
+    #[test]
+    fn snpns() {
+        let snpn = PlmnDomain::snpn("999", "70", "000007ED9D5").unwrap();
+        assert_eq!(snpn.to_string(), "nid000007ed9d5.mnc070.mcc999");
+        assert_eq!((snpn.parts(), snpn.nid()), (("999", "070"), Some("000007ed9d5")));
+        assert_eq!(
+            PlmnDomain::of_fqdn("sepp.5gc.NID000007ed9D5.mnc070.mcc999.3gppnetwork.org"),
+            Some(snpn.clone())
+        );
+        assert_eq!(originating_plmn("999-70-000007ed9d5"), Some(snpn.clone()));
+        assert_eq!(PlmnDomain::of_json(&snpn.to_json()), Some(snpn.clone()));
+        let configured = Plmn {
+            mcc: "999".into(),
+            mnc: "70".into(),
+            nid: Some("000007ed9d5".into()),
+        };
+        assert_eq!(
+            (configured.domain(), configured.to_string()),
+            (Some(snpn.clone()), "999-70-000007ed9d5".into())
+        );
+        let plmn = PlmnDomain::new("999", "70").unwrap();
+        assert_eq!((plmn.parts(), plmn.nid()), (("999", "070"), None));
+        for other in [
+            Some(plmn),
+            PlmnDomain::snpn("999", "70", "000007ed9d6"),
+            PlmnDomain::snpn("999", "71", "000007ed9d5"),
+        ] {
+            assert!(other.is_some_and(|o| o != snpn));
+        }
+        for bad in ["999-70-000007ed9d", "999-70-000007ed9d5-1", "999-70-"] {
+            assert_eq!(originating_plmn(bad), None, "{bad}");
+        }
+        assert_eq!(
+            PlmnDomain::of_json(&serde_json::json!({ "mcc": "999", "mnc": "70", "nid": 7 })),
+            None
+        );
+    }
+
+    /// Whose a subscriber is, for an SNPN; and for the PLMN with its ID.
+    #[test]
+    fn homes_of_an_snpns_ues() {
+        let snpn = |nid: &str| PlmnDomain::snpn("999", "70", nid).unwrap();
+        let own = [snpn("000007ed9d5")];
+        for at_home in [
+            "suci-0-999-70-0-0-0-0000000001",
+            "imsi-999700000000001",
+            "nai-robot@5gc.nid000007ed9d5.mnc070.mcc999.3gppnetwork.org",
+        ] {
+            assert_eq!(homes(&own, at_home), [], "{at_home}");
+        }
+        let plmn = PlmnDomain::new("999", "70").unwrap();
+        assert_eq!(
+            homes(&own, "nai-x@5gc.mnc070.mcc999.3gppnetwork.org"),
+            std::slice::from_ref(&plmn)
+        );
+        assert_eq!(
+            homes(&own, "nai-x@5gc.nid000007ed9d6.mnc070.mcc999.3gppnetwork.org"),
+            [snpn("000007ed9d6")]
+        );
+        assert_eq!(
+            homes(
+                &[plmn],
+                "suci-1-5gc.nid000007ed9d5.mnc070.mcc999.3gppnetwork.org-0-0-0-robot"
+            ),
+            own
+        );
     }
 
     #[test]
@@ -536,6 +696,21 @@ mod tests {
         let (a, b) = (TestCa::new("A"), TestCa::new("B"));
         let (ca_a, ca_b) = (a.certificate(), b.certificate());
         let plmn = |mnc: &str| PlmnDomain::new("999", mnc).unwrap();
+        // An SNPN's is not the PLMN's with its ID, nor the other way.
+        let snpn = PlmnDomain::snpn("999", "010", "000007ed9d5").unwrap();
+        let of_snpn = format!("sepp.5gc.{snpn}.3gppnetwork.org");
+        let anchors = PlmnAnchors::new(&[(vec![plmn("010")], &ca_a), (vec![snpn], &ca_b)]).unwrap();
+        for (ca, name, ok) in [
+            (&a, &fqdn("010"), true),
+            (&b, &of_snpn, true),
+            (&a, &of_snpn, false),
+            (&b, &fqdn("010"), false),
+        ] {
+            let pem = ca.issue(&[name], None).certificate;
+            let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+            let verified = anchors.verify_client_cert(&der, &[], UnixTime::now());
+            assert_eq!(verified.is_ok(), ok, "{name}");
+        }
         let anchors = PlmnAnchors::new(&[
             (vec![plmn("010"), plmn("011")], ca_a.as_str()),
             (vec![plmn("020")], ca_b.as_str()),
@@ -596,6 +771,7 @@ mod tests {
                 .map(|(mcc, mnc)| Plmn {
                     mcc: mcc.to_string(),
                     mnc: mnc.to_string(),
+                    nid: None,
                 })
                 .collect(),
             ..Default::default()
@@ -629,6 +805,21 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(o.origin(), "001-001");
+        let plmn = PlmnDomain::new("001", "02").unwrap();
+        assert_eq!(o.purpose(&plmn), None);
+        // An SNPN, by its name, and the PLMN with its ID.
+        let snpn = "amf.5gc.nid000007ed9d5.mnc001.mcc001.3gppnetwork.org";
+        let s = outside(&config(Some(snpn), "http://127.0.0.1:1", &[])).unwrap();
+        assert_eq!(s.origin(), "001-001-000007ed9d5");
+        assert_eq!(s.purpose(&plmn).unwrap(), "SNPN_INTERCONNECT: AMF");
+        assert_eq!(
+            (s.other(snpn), o.purpose(&o.other(snpn).unwrap())),
+            (None, s.purpose(&plmn))
+        );
+        assert_eq!(
+            s.other("ausf.5gc.mnc001.mcc001.3gppnetwork.org"),
+            PlmnDomain::new("001", "01")
+        );
     }
 
     #[test]
@@ -674,6 +865,5 @@ mod tests {
         assert!(is_own(&PlmnDomain::new("999", "89").unwrap(), &own));
         assert!(!is_own(&PlmnDomain::new("999", "88").unwrap(), &own));
         assert_eq!(originating_plmn("999-89; src: SEPP-x"), PlmnDomain::new("999", "89"));
-        assert_eq!(originating_plmn("999-89-000007ed9d5"), None);
     }
 }

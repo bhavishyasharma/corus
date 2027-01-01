@@ -8,7 +8,7 @@ use http::{HeaderMap, Method, StatusCode, header};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::interconnect::{ORIGINATING_NETWORK_ID, Outside};
+use crate::interconnect::{INTERPLMN_PURPOSE, ORIGINATING_NETWORK_ID, Outside};
 use crate::multipart::{self, Multipart, Part};
 use crate::{APPLICATION_JSON, APPLICATION_PROBLEM_JSON, SbiError};
 
@@ -271,13 +271,19 @@ impl SbiClient {
             }
             _ => self.http.request(method, url),
         };
-        let mut named = false;
+        let (mut named, mut purposeful) = (false, false);
         for (name, value) in headers {
             named |= name == ORIGINATING_NETWORK_ID;
+            purposeful |= name == INTERPLMN_PURPOSE;
             request = request.header(name, value);
         }
-        if let (Some((outside, _)), false) = (other, named) {
-            request = request.header(ORIGINATING_NETWORK_ID, outside.origin());
+        if let Some((outside, plmn)) = other {
+            if !named {
+                request = request.header(ORIGINATING_NETWORK_ID, outside.origin());
+            }
+            if let Some(purpose) = outside.purpose(&plmn).filter(|_| !purposeful) {
+                request = request.header(INTERPLMN_PURPOSE, purpose);
+            }
         }
         request
     }

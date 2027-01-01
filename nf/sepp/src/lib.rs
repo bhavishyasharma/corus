@@ -310,6 +310,7 @@ pub async fn serve_with<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let config = config.with_defaults();
     config.check()?;
     let anchors = Arc::new(config.anchors()?);
     let files = config
@@ -418,7 +419,7 @@ where
 }
 
 /// The profile with what a SEPP says of itself (TS 29.510 `SeppInfo`): the
-/// PLMNs reachable through it, and for what.
+/// PLMNs and SNPNs reachable through it, and for what.
 fn with_sepp_info(
     profile: &corus_sbi_models::NnrfNfManagementNfProfile,
     config: &Config,
@@ -437,12 +438,19 @@ fn with_sepp_info(
                 .collect::<Vec<_>>(),
         );
     }
-    if !plmns.is_empty() {
-        info["remotePlmnList"] = serde_json::json!(plmns);
+    let (snpns, plmns): (Vec<_>, Vec<_>) = plmns.into_iter().partition(|p| p.nid.is_some());
+    for (name, networks) in [("remotePlmnList", plmns), ("remoteSnpnList", snpns)] {
+        if !networks.is_empty() {
+            info[name] = serde_json::json!(networks);
+        }
+    }
+    if !purposes.is_empty() {
         info["n32Purposes"] = serde_json::json!(purposes);
     }
     doc["seppInfo"] = info;
     doc["fqdn"] = serde_json::json!(config.fqdn);
-    doc["plmnList"] = serde_json::json!(config.plmns);
+    let is_snpn = config.plmns.iter().any(|p| p.nid.is_some());
+    let list = if is_snpn { "snpnList" } else { "plmnList" };
+    doc[list] = serde_json::json!(config.plmns);
     Ok(serde_json::from_value(doc)?)
 }

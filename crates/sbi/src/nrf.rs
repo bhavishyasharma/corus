@@ -582,11 +582,10 @@ pub fn subscriber_params(
 /// The discovery parameter for NFs in `plmn` (TS 29.510 §6.2.3.2.3.1), as
 /// of a subscriber's home PLMN ([`SbiClient::home_plmn`]).
 pub fn in_plmn(plmn: &crate::interconnect::PlmnDomain) -> (&'static str, String) {
-    let (mcc, mnc) = plmn.parts();
-    (
-        "target-plmn-list",
-        serde_json::json!([{ "mcc": mcc, "mnc": mnc }]).to_string(),
-    )
+    match plmn.nid() {
+        Some(_) => ("target-snpn", plmn.to_json().to_string()),
+        None => ("target-plmn-list", serde_json::json!([plmn.to_json()]).to_string()),
+    }
 }
 
 /// A query parameter value, percent-encoded (RFC 3986 unreserved
@@ -671,10 +670,12 @@ pub fn nf_api_root(profile: &Value) -> Option<String> {
 /// so it is with the SBI's TLS identity installed. Without one (a lab or
 /// test core in cleartext) it is "http" on port 80.
 pub fn nrf_api_root(mcc: &str, mnc: &str) -> String {
-    format!(
-        "{}://nrf.5gc.mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org",
-        crate::tls::scheme()
-    )
+    nrf_api_root_in(&format!("mnc{mnc:0>3}.mcc{mcc}"))
+}
+
+/// The same in a PLMN's or SNPN's domain (TS 23.003 §28.2).
+pub fn nrf_api_root_in(domain: &str) -> String {
+    format!("{}://nrf.5gc.{domain}.3gppnetwork.org", crate::tls::scheme())
 }
 
 /// A SEPP's apiRoot, toward its PLMN's NFs, from its profile (TS 29.510

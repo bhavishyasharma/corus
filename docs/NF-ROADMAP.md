@@ -329,7 +329,11 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Done (step 6, PRINS):** N32-f through roaming intermediaries, which
   may change what they are allowed to and read what is not encrypted
   (ADR 0026, `withIPX`).
-- **Not yet:** SNPNs (ADR 0027).
+- **Done (step 6, SNPNs, first part):** the SEPP of a stand-alone
+  non-public network, and N32 between one and a credentials holder (a PLMN
+  or another SNPN).
+- **Not yet:** the NRF, and the AMF, AUSF, UDM and SMF, in an SNPN (ADR
+  0027, steps 2–4).
 
 ## Analytics
 

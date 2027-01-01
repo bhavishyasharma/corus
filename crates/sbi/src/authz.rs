@@ -243,11 +243,16 @@ pub async fn authorize(client: ClientIdentity, mut request: Request, next: Next)
                 .headers()
                 .get(crate::interconnect::ORIGINATING_NETWORK_ID)
                 .and_then(|v| v.to_str().ok());
-            if let (Some(origin), Some(consumer)) = (origin, crate::oauth::plmn_claim(&claims, "consumerPlmnId"))
-                && crate::interconnect::originating_plmn(origin).as_ref() != Some(&consumer)
-            {
-                let refusal = crate::oauth::Refusal::Invalid(format!("the token's consumer is of {consumer}"));
-                return refuse_token(&refusal, &realm, &service);
+            let consumer = crate::oauth::network_claim(&claims, "consumer");
+            let mismatch = match (origin, &consumer) {
+                (_, Err(_)) => Some("the token names no network of its consumer's".to_string()),
+                (Some(origin), Ok(Some(consumer))) => (crate::interconnect::originating_plmn(origin).as_ref()
+                    != Some(consumer))
+                .then(|| format!("the token's consumer is of {consumer}")),
+                _ => None,
+            };
+            if let Some(why) = mismatch {
+                return refuse_token(&crate::oauth::Refusal::Invalid(why), &realm, &service);
             }
             if let Some(needed) =
                 missing_operation_scopes(&service, request.method().as_str(), request.uri().path(), &claims)

@@ -304,6 +304,7 @@ async fn token(
             Plmn {
                 mcc: mcc.into(),
                 mnc: mnc.into(),
+                nid: None,
             }
         });
         let own = &nrf.config.plmn_list;
@@ -316,6 +317,7 @@ async fn token(
             Plmn {
                 mcc: producer.mcc.to_string(),
                 mnc: producer.mnc.to_string(),
+                nid: None,
             },
         ))
     });

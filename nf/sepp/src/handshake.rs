@@ -150,10 +150,28 @@ fn purpose(p: &IntendedN32Purpose) -> String {
         .unwrap_or_default()
 }
 
-fn plmn_ids(list: &[corus_sbi_models::PlmnId]) -> Vec<Plmn> {
-    list.iter()
-        .filter_map(|p| serde_json::from_value(serde_json::to_value(p).ok()?).ok())
+/// The IDs of a PLMN and of an SNPN, in a message: `plmnIdList` and
+/// `snpnIdList`.
+fn network_ids<'a>(
+    plmns: impl IntoIterator<Item = &'a corus_sbi_models::PlmnId>,
+    snpns: impl IntoIterator<Item = &'a corus_sbi_models::PlmnIdNid>,
+) -> Vec<Plmn> {
+    let plmns = plmns.into_iter().map(serde_json::to_value);
+    let snpns = snpns.into_iter().map(serde_json::to_value);
+    plmns
+        .chain(snpns)
+        .filter_map(|id| serde_json::from_value(id.ok()?).ok())
         .collect()
+}
+
+/// The name of the parameter with the IDs of a network, by whether it is an
+/// SNPN.
+fn network_id_list(network: &[Plmn]) -> &'static str {
+    if network.iter().any(|p| p.nid.is_some()) {
+        "snpnIdList"
+    } else {
+        "plmnIdList"
+    }
 }
 
 /// What a peer said of itself in either message.
@@ -336,11 +354,16 @@ async fn negotiate(sepp: &Sepp, peer: &PeerState) -> Result<Arc<N32Context>, Fai
         "sender": sepp.config.fqdn,
         "supportedSecCapabilityList": [protection(peer)],
         "n32HandshakeId": our_id,
-        "plmnIdList": sepp.config.plmns,
-        "targetPlmnId": peer.config.plmns[0],
+        network_id_list(&sepp.config.plmns): sepp.config.plmns,
         "intendedUsagePurpose": purposes,
         "supportedFeatures": FEATURES,
     });
+    let target = &peer.config.plmns[0];
+    request[if target.nid.is_some() {
+        "targetSnpnId"
+    } else {
+        "targetPlmnId"
+    }] = json!(target);
     if !peer.config.prins {
         request["3GppSbiTargetApiRootSupported"] = json!(true);
     }
@@ -375,7 +398,7 @@ async fn negotiate(sepp: &Sepp, peer: &PeerState) -> Result<Arc<N32Context>, Fai
         return Err("it allows no purpose".into());
     }
     let said = Said {
-        plmn_ids: plmn_ids(&answer.plmn_id_list),
+        plmn_ids: network_ids(&answer.plmn_id_list, &answer.snpn_id_list),
         features: Features::parse(answer.supported_features.as_ref().map_or("", |f| f.as_str())),
         n32f: (
             answer.sender_n32f_fqdn.as_ref().map(|f| f.to_string()),
@@ -767,13 +790,10 @@ pub(crate) async fn exchange_capability(
 fn respond(sepp: &Sepp, client: &ClientIdentity, request: &SecNegotiateReqData) -> Result<Value, SbiError> {
     let sender: &str = &request.sender;
     let (peer, identity) = sender_of(sepp, client, Some(sender))?;
-    if let Some(target) = plmn_ids(request.target_plmn_id.as_slice()).first()
-        && !target.domain().is_some_and(|t| sepp.plmns.contains(&t))
-    {
-        return Err(not_allowed(format!(
-            "{}-{} is not this SEPP's PLMN",
-            target.mcc, target.mnc
-        )));
+    let targets = network_ids(&request.target_plmn_id, &request.target_snpn_id);
+    let is_own = |target: &Plmn| target.domain().is_some_and(|t| sepp.plmns.contains(&t));
+    if let Some(other) = targets.iter().find(|t| !is_own(t)) {
+        return Err(not_allowed(format!("{other} is not this SEPP's network")));
     }
     let offered: Vec<String> = request.supported_sec_capability_list.iter().map(capability).collect();
     let id = request.n32_handshake_id.as_ref().map(|i| i.to_string());
@@ -824,7 +844,7 @@ fn respond(sepp: &Sepp, client: &ClientIdentity, request: &SecNegotiateReqData) 
     }
     let our_id = new_id();
     let said = Said {
-        plmn_ids: plmn_ids(&request.plmn_id_list),
+        plmn_ids: network_ids(&request.plmn_id_list, &request.snpn_id_list),
         features: Features::parse(request.supported_features.as_ref().map_or("", |f| f.as_str())),
         n32f: (
             request.sender_n32f_fqdn.as_ref().map(|f| f.to_string()),
@@ -850,7 +870,7 @@ fn respond(sepp: &Sepp, client: &ClientIdentity, request: &SecNegotiateReqData) 
     let mut answer = json!({
         "sender": sepp.config.fqdn,
         "selectedSecCapability": protection,
-        "plmnIdList": sepp.config.plmns,
+        network_id_list(&sepp.config.plmns): sepp.config.plmns,
         "allowedUsagePurpose": allowed.iter().map(|p| json!({ "usagePurpose": p })).collect::<Vec<_>>(),
         "supportedFeatures": FEATURES,
     });

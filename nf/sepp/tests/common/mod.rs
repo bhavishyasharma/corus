@@ -38,6 +38,7 @@ pub fn plmn(mnc: &str) -> Plmn {
     Plmn {
         mcc: "999".into(),
         mnc: mnc.into(),
+        nid: None,
     }
 }
 
@@ -49,6 +50,8 @@ pub fn fqdn(nf: &str, mnc: &str) -> String {
 /// answers with what it was sent.
 pub struct Network {
     pub mnc: &'static str,
+    /// Of an SNPN.
+    pub nid: Option<&'static str>,
     pub ca: TestCa,
     pub tls: TlsConfig,
     pub sbi: Option<TcpListener>,
@@ -81,12 +84,22 @@ async fn echo(method: Method, uri: Uri, headers: HeaderMap, body: String) -> (St
 /// `mnc`s are each test's own: the addresses learned for FQDNs are the
 /// process's.
 pub async fn network(mnc: &'static str, scratch: &Scratch) -> Network {
+    network_of(mnc, None, scratch).await
+}
+
+/// The network with this PLMN ID, or with a NID the SNPN.
+pub async fn network_of(mnc: &'static str, nid: Option<&'static str>, scratch: &Scratch) -> Network {
+    let id = Plmn {
+        nid: nid.map(str::to_string),
+        ..plmn(mnc)
+    };
+    let fqdn = |nf: &str| format!("{nf}.5gc.{}.3gppnetwork.org", id.domain().unwrap());
     let listener = async || TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ca = TestCa::new(mnc);
-    let tls = ca.write(&scratch.0.join(mnc), &[&fqdn("sepp", mnc)], None);
+    let ca = TestCa::new(&id.to_string());
+    let tls = ca.write(&scratch.0.join(id.to_string()), &[&fqdn("sepp")], None);
     let nf = listener().await;
     let nf_port = nf.local_addr().unwrap().port();
-    corus_sbi::client::learn(&fqdn("ausf", mnc), "127.0.0.1".parse().unwrap());
+    corus_sbi::client::learn(&fqdn("ausf"), "127.0.0.1".parse().unwrap());
     tokio::spawn(corus_sbi::server::serve_as_is(
         nf,
         Router::new().fallback(echo),
@@ -95,41 +108,49 @@ pub async fn network(mnc: &'static str, scratch: &Scratch) -> Network {
     let (sbi, n32) = (listener().await, listener().await);
     Network {
         mnc,
+        nid,
         ca,
         tls,
         sbi_root: format!("http://{}", sbi.local_addr().unwrap()),
         n32_port: n32.local_addr().unwrap().port(),
         sbi: Some(sbi),
         n32: Some(n32),
-        nf: format!("http://{}:{nf_port}", fqdn("ausf", mnc)),
+        nf: format!("http://{}:{nf_port}", fqdn("ausf")),
     }
 }
 
 impl Network {
     pub fn fqdn(&self) -> String {
-        fqdn("sepp", self.mnc)
+        format!("sepp.5gc.{}.3gppnetwork.org", self.id().domain().unwrap())
+    }
+
+    pub fn id(&self) -> Plmn {
+        Plmn {
+            nid: self.nid.map(str::to_string),
+            ..plmn(self.mnc)
+        }
     }
 
     /// Its SEPP's configuration, with `partner`'s as its peer.
     pub fn config(&self, partner: &Network) -> Config {
         Config {
             fqdn: self.fqdn(),
-            plmns: vec![plmn(self.mnc)],
+            plmns: vec![self.id()],
             sbi: SbiConfig::default(),
             n32: N32Config {
                 tls: Some(self.tls.clone()),
                 ..Default::default()
             },
             trust_anchors: vec![TrustAnchor {
-                plmns: vec![plmn(partner.mnc)],
+                plmns: vec![partner.id()],
                 certificates: partner.ca.certificate(),
             }],
             peers: vec![Peer {
                 fqdn: partner.fqdn(),
                 port: partner.n32_port,
                 address: Some("127.0.0.1".parse().unwrap()),
-                plmns: vec![plmn(partner.mnc)],
-                purposes: ROAMING.map(str::to_string).to_vec(),
+                plmns: vec![partner.id()],
+                purposes: Vec::new(),
                 initiate: true,
                 prins: false,
                 intermediary: None,

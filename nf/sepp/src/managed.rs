@@ -11,6 +11,8 @@
 //!   (`services`), whether NFs may use telescopic FQDNs (`telescopic`), the
 //!   PLMN's roaming intermediaries (`intermediaries`), and more of each
 //!   partner's SEPP by its `EP_N32`'s id (`peers`).
+//! - An SNPN's NID, which goes with `plmnId` or `remotePlmnId`: `nid`, here
+//!   or of the partner (ADR 0027).
 //! - Topology hiding is on with vendor data `topology-hiding`, which has
 //!   the names that are not hidden; its key is a secret, so not managed
 //!   data but the bootstrap's `[deployment.topology-hiding]`.
@@ -26,7 +28,6 @@ use serde_json::Value;
 
 use crate::config::{
     Config, Intermediary, Mismatch, N32Config, Peer, Plmn, SbiConfig, Telescopic, TopologyHiding, TrustAnchor,
-    default_purposes,
 };
 use crate::modify::Modifiable;
 
@@ -35,6 +36,8 @@ use crate::modify::Modifiable;
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct VsData {
     pub n32: VsN32,
+    /// The NID, with `plmnId`, if the SEPP is an SNPN's.
+    pub nid: Option<String>,
     /// More PLMN IDs of the SEPP's PLMN than its `plmnId`.
     pub plmns: Vec<Plmn>,
     pub trust_anchors: Vec<TrustAnchor>,
@@ -60,9 +63,11 @@ pub struct VsN32 {
 pub struct VsPeer {
     pub port: Option<u16>,
     pub address: Option<IpAddr>,
+    /// The NID, with `remotePlmnId`, if the partner is an SNPN.
+    pub nid: Option<String>,
     /// More PLMN IDs of the partner than `remotePlmnId`.
     pub plmns: Vec<Plmn>,
-    pub purposes: Option<Vec<String>>,
+    pub purposes: Vec<String>,
     pub initiate: Option<bool>,
     /// With `withIPX`, the one of `intermediaries` on this SEPP's side, by
     /// its FQDN; without, there are the partner's only.
@@ -98,9 +103,10 @@ struct HidingKey {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Sepp;
 
-fn plmn(value: Option<&Value>, attribute: &str) -> Result<Plmn, MnsError> {
-    value
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+/// The PLMN of `attribute`, or with `nid` the SNPN.
+fn plmn(value: Option<&Value>, nid: Option<String>, attribute: &str) -> Result<Plmn, MnsError> {
+    let plmn: Option<Plmn> = value.and_then(|v| serde_json::from_value(v.clone()).ok());
+    plmn.map(|plmn| Plmn { nid, ..plmn })
         .ok_or_else(|| MnsError::validation(format!("{attribute}: a PLMN ID is needed")))
 }
 
@@ -113,7 +119,7 @@ impl Function for Sepp {
         let mut vs: VsData = vsdata::read(ctx.function, Self::NF)?;
         let attrs = corus_mns::attributes(ctx.function);
         let sap = host::sbi_sap(ctx.function)?;
-        let own = plmn(attrs.get("plmnId"), "plmnId")?;
+        let own = plmn(attrs.get("plmnId"), vs.nid.take(), "plmnId")?;
         let fqdn = attrs.get("fqdn").and_then(Value::as_str).unwrap_or_default();
 
         let mut peers = Vec::new();
@@ -121,7 +127,11 @@ impl Function for Sepp {
             let id = ep.get("id").and_then(Value::as_str).unwrap_or_default();
             let attrs = corus_mns::attributes(ep);
             let more = vs.peers.remove(id).unwrap_or_default();
-            let mut plmns = vec![plmn(attrs.get("remotePlmnId"), &format!("EP_N32 {id}: remotePlmnId"))?];
+            let mut plmns = vec![plmn(
+                attrs.get("remotePlmnId"),
+                more.nid,
+                &format!("EP_N32 {id}: remotePlmnId"),
+            )?];
             plmns.extend(more.plmns);
             peers.push(Peer {
                 fqdn: attrs
@@ -132,7 +142,7 @@ impl Function for Sepp {
                 port: more.port.unwrap_or(443),
                 address: more.address,
                 plmns,
-                purposes: more.purposes.unwrap_or_else(default_purposes),
+                purposes: more.purposes,
                 initiate: more.initiate.unwrap_or(true),
                 prins: attrs.get("withIPX").and_then(Value::as_bool) == Some(true),
                 intermediary: more.intermediary,
@@ -154,7 +164,9 @@ impl Function for Sepp {
         let mut ctx = ctx.clone();
         if ctx.nrf_api_root.is_none() {
             // SeppFunction has a plmnId, where other NFs have a list.
-            ctx.nrf_api_root = Some(host::nrf_api_root(&plmns[0].mcc, &plmns[0].mnc));
+            ctx.nrf_api_root = plmns[0]
+                .domain()
+                .map(|d| corus_sbi::nrf::nrf_api_root_in(&d.to_string()));
         }
         let nrf = host::nrf_config(&ctx, sap.ip(), vs.scp)?.map(|mut nrf| {
             nrf.fqdn = Some(fqdn.to_string());
@@ -197,7 +209,8 @@ impl Function for Sepp {
             telescopic: vs.telescopic,
             topology_hiding,
             nrf,
-        };
+        }
+        .with_defaults();
         config
             .check()
             .and_then(|()| config.anchors())
@@ -302,6 +315,25 @@ mod tests {
         assert!(with(false, through).is_err(), "an intermediary without withIPX");
         assert!(with(true, json!({ "intermediary": "ri2.ipx.example" })).is_err());
         assert!(changed(&|f| f["EP_N32"][0]["attributes"]["remoteSeppAddress"] = json!("10.0.0.1")).is_err());
+
+        // An SNPN's SEPP, with a PLMN as partner.
+        let snpn = |fqdn: &str| {
+            changed(&|f| {
+                f["attributes"]["fqdn"] = json!(fqdn);
+                f["VsDataContainer"][0]["attributes"]["vsData"]["nid"] = json!("000007ed9d5");
+            })
+        };
+        let config = snpn("sepp.5gc.nid000007ed9d5.mnc001.mcc001.3gppnetwork.org").unwrap();
+        assert_eq!(config.plmns[0].to_string(), "001-01-000007ed9d5");
+        assert_eq!(config.peers[0].purposes, ["SNPN_INTERCONNECT"]);
+        assert_eq!(
+            config.nrf.unwrap().api_root,
+            "http://nrf.5gc.nid000007ed9d5.mnc001.mcc001.3gppnetwork.org"
+        );
+        assert!(
+            snpn("sepp.5gc.mnc001.mcc001.3gppnetwork.org").is_err(),
+            "the PLMN's name"
+        );
         assert!(
             changed(&|f| f["EP_N32"][0]["id"] = json!("other")).is_err(),
             "peers names no EP_N32"

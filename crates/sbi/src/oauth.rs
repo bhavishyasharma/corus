@@ -240,10 +240,10 @@ pub async fn verify(token: &str, service: &str, client: &ClientIdentity) -> Resu
     }
     // For a producer of another PLMN than this NF's (TS 33.501
     // §13.4.1.2.2 step 2).
-    if !claims["producerPlmnId"].is_null()
-        && !plmn_claim(&claims, "producerPlmnId").is_some_and(|p| crate::interconnect::is_own(&p, &me))
-    {
-        return Err(invalid("the token is for a producer of another PLMN"));
+    match network_claim(&claims, "producer") {
+        Ok(None) => {}
+        Ok(Some(network)) if crate::interconnect::is_own(&network, &me) => {}
+        _ => return Err(invalid("the token is for a producer of another PLMN")),
     }
     // In direct communication, the consumer's own (TS 33.501 §13.4.1.1.2).
     if let ClientIdentity::Certificate(client) = client
@@ -261,9 +261,21 @@ pub async fn verify(token: &str, service: &str, client: &ClientIdentity) -> Resu
     Ok(claims)
 }
 
-/// The PLMN in a token's claim.
-pub(crate) fn plmn_claim(claims: &Value, name: &str) -> Option<PlmnDomain> {
-    PlmnDomain::new(claims[name]["mcc"].as_str()?, claims[name]["mnc"].as_str()?)
+/// A claim that names no network, or two.
+#[derive(Debug)]
+pub struct MalformedClaim;
+
+/// The PLMN or SNPN that a token has for the "consumer" or the "producer"
+/// (TS 29.510 `AccessTokenClaims`), if it says.
+pub fn network_claim(claims: &Value, of: &str) -> Result<Option<PlmnDomain>, MalformedClaim> {
+    let (plmn, snpn) = (&claims[format!("{of}PlmnId")], &claims[format!("{of}SnpnId")]);
+    let network = match (plmn, snpn) {
+        (Value::Null, Value::Null) => return Ok(None),
+        (plmn, Value::Null) => PlmnDomain::of_json(plmn).filter(|p| p.nid().is_none()),
+        (Value::Null, snpn) => PlmnDomain::of_json(snpn).filter(|p| p.nid().is_some()),
+        _ => None,
+    };
+    network.map(Some).ok_or(MalformedClaim)
 }
 
 fn chrono_now() -> i64 {
@@ -446,15 +458,20 @@ pub(crate) async fn token_for(
         ("targetNfType", target),
         ("scope", &scope),
     ];
-    let plmns = inter_plmn.map(|i| {
-        let (mcc, mnc) = i.target.parts();
-        (
-            json!(i.requester).to_string(),
-            json!({ "mcc": mcc, "mnc": mnc }).to_string(),
-        )
+    let networks = inter_plmn.map(|i| {
+        let requester = match i.requester.nid {
+            Some(_) => ("requesterSnpnList", json!([i.requester])),
+            None => ("requesterPlmn", json!(i.requester)),
+        };
+        let target = if i.target.nid().is_some() {
+            "targetSnpn"
+        } else {
+            "targetPlmn"
+        };
+        [requester, (target, i.target.to_json())].map(|(name, id)| (name, id.to_string()))
     });
-    if let Some((requester, target)) = &plmns {
-        form.extend([("requesterPlmn", requester.as_str()), ("targetPlmn", target)]);
+    for (name, id) in networks.iter().flatten() {
+        form.push((name, id));
     }
     let form = form
         .iter()
