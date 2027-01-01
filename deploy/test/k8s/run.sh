@@ -863,7 +863,11 @@ NAD
   # its /etc/iproute2/rt_tables, where UERANSIM numbers the routing tables
   # of their interfaces. With the IMS, the IMS client, which shares the
   # UEs' interfaces in the pod. The roaming UE, the third, likewise when told.
-  ue_command="[sh, -c, 'nr-ue -c /config/ue.yaml & until [ -e /tmp/second ]; do sleep 1; done; nr-ue -c /config/ue2.yaml & \
+  # Without IPv6 on their interfaces, where the kernel would send router
+  # solicitations, up to a minute and more after they came up: uplink that
+  # wakes an idle UE. One whose cell or AMF is just going away then loses
+  # its sessions, or never connects again.
+  ue_command="[sh, -c, 'echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6; nr-ue -c /config/ue.yaml & until [ -e /tmp/second ]; do sleep 1; done; nr-ue -c /config/ue2.yaml & \
     until [ -e /tmp/roamer ]; do sleep 1; done; nr-ue -c /config/ue3.yaml & echo \$! > /tmp/roamer.pid; wait']"
   ims_containers=""
   [ -z "$IMS" ] || ims_containers="
