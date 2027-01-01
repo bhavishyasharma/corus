@@ -332,8 +332,9 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Done (step 6, SNPNs, first part):** the SEPP of a stand-alone
   non-public network, and N32 between one and a credentials holder (a PLMN
   or another SNPN).
-- **Not yet:** the NRF, and the AMF, AUSF, UDM and SMF, in an SNPN (ADR
-  0027, steps 2–4).
+- **Done (step 6, SNPNs, second part):** the NRF of an SNPN, and discovery
+  and access tokens between it and its credentials holder's.
+- **Not yet:** the AMF, AUSF, UDM and SMF in an SNPN (ADR 0027, steps 3–4).
 
 ## Analytics
 

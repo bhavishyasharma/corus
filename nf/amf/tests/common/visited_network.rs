@@ -115,7 +115,7 @@ impl Network {
     /// Run its NRF and SEPP, which has the partner through `ri`, if any.
     async fn start(&mut self, partner: &Network, ri: Option<&ri::Ri>, stops: &mut Vec<oneshot::Sender<()>>) {
         let config = corus_nrf::Config {
-            plmn_list: vec![serde_json::from_value(json!(plmn(self.mnc))).unwrap()],
+            plmn_list: vec![plmn(self.mnc)],
             partners: vec![corus_nrf::config::PartnerNrf {
                 plmn: plmn(partner.mnc),
                 api_root: partner.nrf_root.clone(),

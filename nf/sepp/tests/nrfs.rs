@@ -45,7 +45,7 @@ async fn nrf(of: &Network) -> (TcpListener, NrfConfig) {
 
 fn serve_nrf(listener: TcpListener, of: &Network, other: &Network, other_nrf: &NrfConfig) {
     let config = corus_nrf::Config {
-        plmn_list: vec![serde_json::from_value(json!(plmn(of.mnc))).unwrap()],
+        plmn_list: vec![plmn(of.mnc)],
         partners: vec![corus_nrf::config::PartnerNrf {
             plmn: plmn(other.mnc),
             api_root: other_nrf.api_root.clone(),

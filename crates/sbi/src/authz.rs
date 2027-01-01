@@ -118,6 +118,11 @@ pub struct Policy {
     pub nf: Option<Vec<String>>,
     /// Each service's `allowedNfTypes`, by service name.
     pub services: BTreeMap<String, Vec<String>>,
+    /// The SNPNs whose NFs may use this NF's services (`allowedSnpns`, TS
+    /// 29.510 §6.1.6.2.2): none but its own, if not set.
+    pub snpns: Option<Vec<crate::interconnect::Plmn>>,
+    /// Each service's own, in place of the NF's.
+    pub service_snpns: BTreeMap<String, Vec<crate::interconnect::Plmn>>,
     /// The services that require OAuth 2.0 access tokens (`oauth2Required`,
     /// TS 33.501 §13.4.1).
     pub oauth2: std::collections::BTreeSet<String>,

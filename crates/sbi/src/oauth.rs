@@ -95,8 +95,8 @@ pub struct Grant {
     pub audience: Audience,
     pub scope: Vec<String>,
     pub lifetime: Duration,
-    /// The consumer's and the producer's PLMNs, if they differ (TS 33.501
-    /// §13.4.1.2.2).
+    /// The consumer's and the producer's PLMNs or SNPNs, if they differ
+    /// (TS 33.501 §13.4.1.2.2).
     pub plmns: Option<(Plmn, Plmn)>,
 }
 
@@ -120,8 +120,10 @@ pub fn issue(tls: &Tls, grant: &Grant, now: i64) -> Option<String> {
         "exp": now + i64::try_from(grant.lifetime.as_secs()).unwrap_or(i64::MAX),
     });
     if let Some((consumer, producer)) = &grant.plmns {
-        claims["consumerPlmnId"] = json!(consumer);
-        claims["producerPlmnId"] = json!(producer);
+        for (of, network) in [("consumer", consumer), ("producer", producer)] {
+            let kind = if network.nid.is_some() { "Snpn" } else { "Plmn" };
+            claims[format!("{of}{kind}Id")] = json!(network);
+        }
     }
     let input = format!(
         "{}.{}",

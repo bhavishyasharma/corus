@@ -93,6 +93,16 @@ impl PlmnDomain {
         id
     }
 
+    /// The same as a configuration has it.
+    pub fn id(&self) -> Plmn {
+        let (mcc, mnc) = self.parts();
+        Plmn {
+            mcc: mcc.to_string(),
+            mnc: mnc.to_string(),
+            nid: self.nid().map(str::to_string),
+        }
+    }
+
     /// Whether its PLMN ID is `other`'s, whatever their NIDs.
     fn has_plmn_id_of(&self, other: &PlmnDomain) -> bool {
         self.parts() == other.parts()
@@ -370,6 +380,12 @@ pub const INTERPLMN_PURPOSE: &str = "3gpp-sbi-interplmn-purpose";
 /// or mobility between PLMNs (TS 29.500 §6.14.3).
 pub const SNPN_INTERCONNECT: &str = "SNPN_INTERCONNECT";
 
+/// The `3gpp-Sbi-Interplmn-Purpose` of a request of an NF of type `nf_type`
+/// in `own` to `other`, where it must say: if either is an SNPN.
+pub fn purpose_between(own: &Plmn, other: &PlmnDomain, nf_type: &str) -> Option<String> {
+    (own.nid.is_some() || other.nid().is_some()).then(|| format!("{SNPN_INTERCONNECT}: {nf_type}"))
+}
+
 /// The PLMN or SNPN in a `3gpp-Sbi-Originating-Network-Id`; `None` for
 /// anything else.
 pub fn originating_plmn(value: &str) -> Option<PlmnDomain> {
@@ -442,14 +458,7 @@ impl Outside {
         }
         let plmn = match (nrf.plmns.iter().find(|p| p.domain().is_some()), own.first()) {
             (Some(p), _) => p.clone(),
-            (None, Some(p)) => {
-                let (mcc, mnc) = p.parts();
-                Plmn {
-                    mcc: mcc.to_string(),
-                    mnc: mnc.to_string(),
-                    nid: p.nid().map(str::to_string),
-                }
-            }
+            (None, Some(p)) => p.id(),
             (None, None) => return Ok(None),
         };
         serves(own.iter().cloned());
@@ -469,8 +478,7 @@ impl Outside {
     /// What a request to `other` is for, where it must say (TS 29.500
     /// §6.14.2): `<purpose>: <more>`.
     pub(crate) fn purpose(&self, other: &PlmnDomain) -> Option<String> {
-        let is_snpns = self.plmn.nid.is_some() || other.nid().is_some();
-        is_snpns.then(|| format!("{SNPN_INTERCONNECT}: {}", self.nf_type))
+        purpose_between(&self.plmn, other, &self.nf_type)
     }
 
     /// The PLMN `host` names, if it is another.

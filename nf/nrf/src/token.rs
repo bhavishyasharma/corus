@@ -21,7 +21,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Form, Router};
-use corus_sbi::interconnect::Plmn;
+use corus_sbi::interconnect::{Plmn, PlmnDomain};
 use corus_sbi::multipart::{self, Part};
 use corus_sbi::oauth::{self, Audience, Grant, THUMBPRINT};
 use corus_sbi::server::ClientIdentity;
@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::Nrf;
-use crate::interplmn::allows_plmn;
+use crate::interplmn::admit;
 
 /// How long a token lasts.
 pub const LIFETIME: Duration = Duration::from_secs(3600);
@@ -157,18 +157,30 @@ fn allows(doc: &Value, nf_type: &str) -> bool {
     }
 }
 
-/// `producer` with the services it lets NFs of `plmn` use, if any.
-fn admitting(mut producer: Value, plmn: &corus_sbi::interconnect::PlmnDomain) -> Option<Value> {
-    if !allows_plmn(&producer, plmn) {
-        return None;
+/// The networks that an access token request names: the requester's (none
+/// if it does not say) and the target.
+fn networks(form: &HashMap<String, String>) -> Result<(Vec<Plmn>, Option<PlmnDomain>), String> {
+    let ids = |name: &str, snpn: bool| -> Result<Vec<Plmn>, String> {
+        let bad = || format!("{name} is not {} ID", if snpn { "an SNPN" } else { "a PLMN" });
+        let Some(text) = form.get(name) else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<Plmn> = match serde_json::from_str::<Value>(text).map_err(|_| bad())? {
+            Value::Array(list) if name.ends_with("List") => serde_json::from_value(Value::Array(list)),
+            one => serde_json::from_value(one).map(|one| vec![one]),
+        }
+        .map_err(|_| bad())?;
+        let good = |id: &Plmn| id.domain().is_some() && id.nid.is_some() == snpn;
+        if ids.iter().all(good) { Ok(ids) } else { Err(bad()) }
+    };
+    let mut requesters = ids("requesterPlmn", false)?;
+    requesters.extend(ids("requesterSnpnList", true)?);
+    let mut targets = ids("targetPlmn", false)?;
+    targets.extend(ids("targetSnpn", true)?);
+    if targets.len() > 1 {
+        return Err("targetPlmn and targetSnpn are two networks".into());
     }
-    if let Some(services) = producer.get_mut("nfServices").and_then(Value::as_array_mut) {
-        services.retain(|s| allows_plmn(s, plmn));
-    }
-    if let Some(services) = producer.get_mut("nfServiceList").and_then(Value::as_object_mut) {
-        services.retain(|_, s| allows_plmn(s, plmn));
-    }
-    Some(producer)
+    Ok((requesters, targets.pop().and_then(|t| t.domain())))
 }
 
 async fn token(
@@ -202,13 +214,14 @@ async fn token(
         }
     };
     // Between PLMNs (TS 33.501 §13.4.1.2.2): whose NF asks, and for whose.
-    let plmn = |name: &str| form.get(name).map(|v| serde_json::from_str::<Plmn>(v));
-    let (requester, target) = match (plmn("requesterPlmn").transpose(), plmn("targetPlmn").transpose()) {
-        (Ok(r), Ok(t)) => (r, t),
-        _ => return refuse("invalid_request", "requesterPlmn or targetPlmn is not a PLMN ID"),
+    let (requesters, target) = match networks(&form) {
+        Ok(networks) => networks,
+        Err(why) => return refuse("invalid_request", why),
     };
-    let requesters: Vec<_> = requester.iter().filter_map(Plmn::domain).collect();
-    let other = match nrf.requesting_plmn(&headers, &requesters) {
+    let other = match nrf.requesting_plmn(
+        &headers,
+        &requesters.iter().filter_map(Plmn::domain).collect::<Vec<_>>(),
+    ) {
         Ok(other) => other,
         Err(e) => return refuse("invalid_request", e.problem.detail.unwrap_or_default()),
     };
@@ -226,15 +239,15 @@ async fn token(
         }
         _ => {}
     }
-    if let Some(target) = target.as_ref().and_then(Plmn::domain)
-        && !nrf.is_own(&target)
+    if let Some(target) = &target
+        && !nrf.is_own(target)
     {
         if other.is_some() {
             return refuse("invalid_request", format!("{target} is not this NRF's PLMN"));
         }
         let mut form = form.clone();
         form.insert("nfType".into(), consumer_type.clone());
-        return match nrf.token_in(&target, &form).await {
+        return match nrf.token_in(target, &form).await {
             Ok((status, _, body)) => {
                 tracing::info!(%consumer, %consumer_type, plmn = %target, %status, "access token asked of another PLMN's NRF");
                 (
@@ -281,7 +294,17 @@ async fn token(
         (None, None) => return refuse("invalid_request", "targetNfType or targetNfInstanceId is needed"),
     };
     let producers: Vec<Value> = match &other {
-        Some(plmn) => producers.into_iter().filter_map(|p| admitting(p, plmn)).collect(),
+        Some(plmn) => producers
+            .into_iter()
+            // The NRF's own services are for whom the SEPPs let in, unless
+            // its policy says which SNPNs.
+            .filter_map(|mut p| {
+                if p["nfType"] == "NRF" && p["allowedSnpns"].is_null() && plmn.nid().is_some() {
+                    p["allowedSnpns"] = json!([plmn.to_json()]);
+                }
+                admit(&mut p, plmn).then_some(p)
+            })
+            .collect(),
         None => producers,
     };
     let scope = match grant_scopes(&scope, &producers, &consumer_type, consumer) {
@@ -299,27 +322,14 @@ async fn token(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let plmns = other.as_ref().and_then(|other| {
-        let consumer = requester.unwrap_or_else(|| {
-            let (mcc, mnc) = other.parts();
-            Plmn {
-                mcc: mcc.into(),
-                mnc: mnc.into(),
-                nid: None,
-            }
-        });
         let own = &nrf.config.plmn_list;
-        let producer = target
-            .as_ref()
-            .and_then(|t| own.iter().find(|p| crate::interplmn::domain(p) == t.domain()))
+        let producer = own
+            .iter()
+            .find(|p| target.is_some() && p.domain() == target)
             .or(own.first())?;
-        Some((
-            consumer,
-            Plmn {
-                mcc: producer.mcc.to_string(),
-                mnc: producer.mnc.to_string(),
-                nid: None,
-            },
-        ))
+        // As the requester has it, if it says.
+        let consumer = requesters.iter().find(|r| r.domain().as_ref() == Some(other)).cloned();
+        Some((consumer.unwrap_or_else(|| other.id()), producer.clone()))
     });
     let grant = Grant {
         subject: consumer,

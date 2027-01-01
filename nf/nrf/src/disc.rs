@@ -25,13 +25,13 @@ use axum::extract::{Query, State};
 use axum::routing::get;
 use corus_sbi::interconnect::PlmnDomain;
 use corus_sbi::{Cause, Json, SbiError};
-use corus_sbi_models::{Guami, PlmnId, SearchResult, Snssai, Tai};
+use corus_sbi_models::{Guami, PlmnId, PlmnIdNid, SearchResult, Snssai, Tai};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::Nrf;
-use crate::interplmn::{domain_of, view};
+use crate::interplmn::{named, view};
 
 /// API name and version in request paths.
 pub const BASE_PATH: &str = "/nnrf-disc/v1";
@@ -47,7 +47,9 @@ const EVALUATED: &[&str] = &[
     "service-names",
     "snssais",
     "target-plmn-list",
+    "target-snpn",
     "requester-plmn-list",
+    "requester-snpn-list",
     "dnn",
     "tai",
     "guami",
@@ -62,6 +64,7 @@ const EVALUATED: &[&str] = &[
     "routing-indicator",
     "group-id-list",
     "remote-plmn-id",
+    "remote-snpn-id",
     "limit",
     "complete-profile",
 ];
@@ -82,10 +85,8 @@ async fn search(
 ) -> Result<Json<SearchResult>, SbiError> {
     let mut search = Search::from_query(&query)?;
     // A requester of another PLMN, whose SEPP's requests come from ours.
-    let requesters: Vec<PlmnDomain> = json_param::<Vec<PlmnId>>(&query, "requester-plmn-list")?
-        .iter()
-        .filter_map(domain_of)
-        .collect();
+    let mut requesters = networks::<Vec<PlmnId>>(&query, "requester-plmn-list", false)?;
+    requesters.extend(networks::<Vec<PlmnIdNid>>(&query, "requester-snpn-list", true)?);
     let other = nrf.requesting_plmn(&headers, &requesters)?;
     let complete = match query.get("complete-profile").map(String::as_str) {
         None => false,
@@ -113,16 +114,16 @@ async fn search(
     // NFs of another PLMN: its NRF knows them (§5.3.2.2.3). Between PLMNs
     // only the first target counts.
     if other.is_none()
-        && let Some(target) = search.target_plmns.first().and_then(domain_of)
-        && !nrf.is_own(&target)
-        && nrf.reaches(&target)
+        && let Some(target) = search.target_plmns.first()
+        && !nrf.is_own(target)
+        && nrf.reaches(target)
     {
-        let result = nrf.discover_in(&target, &query).await?;
+        let result = nrf.discover_in(target, &query).await?;
         return serde_json::from_value(result)
             .map(Json)
             .map_err(|e| SbiError::new(Cause::SystemFailure, format!("the answer of the NRF of {target}: {e}")));
     }
-    let nrf_plmns: Vec<Value> = nrf.config.plmn_list.iter().map(to_json).collect::<Result<_, _>>()?;
+    let nrf_plmns: Vec<PlmnDomain> = nrf.config.plmn_list.iter().filter_map(|p| p.domain()).collect();
     if search.needs_group_map(&nrf) {
         search.mapped_group = group_of(&nrf, &search).await;
     }
@@ -181,8 +182,8 @@ struct Search {
     service_names: Vec<String>,
     /// Requested S-NSSAIs, as JSON (`{"sst": 1, "sd": "010203"}`).
     snssais: Vec<Value>,
-    /// Requested PLMNs, as JSON (`{"mcc": "001", "mnc": "01"}`).
-    target_plmns: Vec<Value>,
+    /// Requested PLMNs, and an SNPN.
+    target_plmns: Vec<PlmnDomain>,
     dnn: Option<String>,
     /// A TAI the NF is to serve, as JSON (`{"plmnId": …, "tac": "000001"}`).
     tai: Option<Value>,
@@ -204,8 +205,8 @@ struct Search {
     routing_indicator: Option<String>,
     /// NF groups (`groupId`), one of which the NF is to be in.
     group_ids: Vec<String>,
-    /// A PLMN the SCP or SEPP is to reach, as JSON.
-    remote_plmn: Option<Value>,
+    /// The PLMN and the SNPN the SCP or SEPP is to reach.
+    remote_plmns: Vec<PlmnDomain>,
     limit: Option<usize>,
 }
 
@@ -228,6 +229,10 @@ impl Search {
             .get("target-nf-instance-id")
             .map(|v| v.parse().map_err(|_| invalid("target-nf-instance-id", "not a UUID")))
             .transpose()?;
+        let mut target_plmns = networks::<Vec<PlmnId>>(query, "target-plmn-list", false)?;
+        target_plmns.extend(networks::<PlmnIdNid>(query, "target-snpn", true)?);
+        let mut remote_plmns = networks::<PlmnId>(query, "remote-plmn-id", false)?;
+        remote_plmns.extend(networks::<PlmnIdNid>(query, "remote-snpn-id", true)?);
         Ok(Search {
             target_nf_type: required("target-nf-type")?,
             requester_nf_type: required("requester-nf-type")?,
@@ -238,7 +243,7 @@ impl Search {
                 .map(|v| v.split(',').map(str::to_string).collect())
                 .unwrap_or_default(),
             snssais: json_param::<Vec<Snssai>>(query, "snssais")?,
-            target_plmns: json_param::<Vec<PlmnId>>(query, "target-plmn-list")?,
+            target_plmns,
             dnn: query.get("dnn").cloned(),
             tai: json_param::<Tai>(query, "tai")?.pop(),
             guami: json_param::<Guami>(query, "guami")?.pop(),
@@ -267,7 +272,7 @@ impl Search {
                 .get("group-id-list")
                 .map(|v| v.split(',').map(str::to_string).collect())
                 .unwrap_or_default(),
-            remote_plmn: json_param::<PlmnId>(query, "remote-plmn-id")?.pop(),
+            remote_plmns,
             mapped_group: None,
             limit,
         })
@@ -276,7 +281,7 @@ impl Search {
     /// Whether the profile matches. On a match, also drop the services the
     /// requester did not ask for, and, if `authorize`, those it may not use
     /// (with `authorize` false: the complete profiles).
-    fn select(&self, doc: &mut Value, nrf_plmns: &[Value], authorize: bool) -> bool {
+    fn select(&self, doc: &mut Value, nrf_plmns: &[PlmnDomain], authorize: bool) -> bool {
         let matches = doc["nfStatus"] == "REGISTERED"
             && doc["nfType"] == self.target_nf_type.as_str()
             && self
@@ -390,15 +395,15 @@ impl Search {
         })
     }
 
-    /// `remote-plmn-id`: one of an SCP's or a SEPP's `remotePlmnList`. One
-    /// without a list does not say that it reaches the PLMN.
+    /// `remote-plmn-id` and `remote-snpn-id`: in an SCP's or a SEPP's
+    /// `remotePlmnList` or `remoteSnpnList`. One without a list does not say
+    /// that it reaches the PLMN.
     fn remote_plmn_matches(&self, doc: &Value) -> bool {
-        self.remote_plmn.as_ref().is_none_or(|remote| {
-            nf_infos(doc, &["scpInfo", "seppInfo"])
-                .iter()
-                .flat_map(|i| i["remotePlmnList"].as_array().into_iter().flatten())
-                .any(|p| same_plmn(p, remote))
-        })
+        let reached: Vec<PlmnDomain> = nf_infos(doc, &["scpInfo", "seppInfo"])
+            .iter()
+            .flat_map(|i| named(i, "remotePlmnList", "remoteSnpnList"))
+            .collect();
+        self.remote_plmns.iter().all(|p| reached.contains(p))
     }
 
     /// The subscriber-related parameters (TS 29.510 §6.2.3.2.3.1): `supi`
@@ -434,23 +439,15 @@ impl Search {
         supi_ok && ri_ok && group_ok
     }
 
-    /// An NF without a `plmnList` belongs to the NRF's PLMNs; if neither is
-    /// known, the NF matches any PLMN.
-    fn plmn_matches(&self, doc: &Value, nrf_plmns: &[Value]) -> bool {
+    /// An NF without a `plmnList` or `snpnList` belongs to the NRF's PLMNs;
+    /// if neither is known, the NF matches any PLMN.
+    fn plmn_matches(&self, doc: &Value, nrf_plmns: &[PlmnDomain]) -> bool {
         if self.target_plmns.is_empty() {
             return true;
         }
-        let plmns = match doc["plmnList"].as_array() {
-            Some(list) if !list.is_empty() => list.as_slice(),
-            _ => nrf_plmns,
-        };
-        plmns.is_empty()
-            || plmns.iter().any(|plmn| {
-                self.target_plmns
-                    .iter()
-                    // 01 and 001 are the same MNC in the FQDNs that say it.
-                    .any(|t| plmn == t || domain_of(plmn).is_some_and(|p| domain_of(t) == Some(p)))
-            })
+        let own = named(doc, "plmnList", "snpnList");
+        let plmns = if own.is_empty() { nrf_plmns } else { &own };
+        plmns.is_empty() || plmns.iter().any(|p| self.target_plmns.contains(p))
     }
 
     /// The S-NSSAIs of the profile (`sNssais`) and of its SMF and UPF
@@ -693,8 +690,16 @@ async fn group_of(nrf: &Nrf, search: &Search) -> Option<String> {
     None
 }
 
+/// Whether two PLMN IDs, or SNPN IDs, are the same.
 fn same_plmn(a: &Value, b: &Value) -> bool {
-    a["mcc"] == b["mcc"] && a["mnc"] == b["mnc"]
+    PlmnDomain::of_json(a).is_some_and(|a| PlmnDomain::of_json(b) == Some(a))
+}
+
+/// Whether two TAIs, or a TAI and a range of them, are of one network: an
+/// SNPN's have its NID (TS 29.571 `Tai`).
+fn same_network(a: &Value, b: &Value) -> bool {
+    let nid = |t: &Value| t["nid"].as_str().map(str::to_ascii_lowercase);
+    same_plmn(&a["plmnId"], &b["plmnId"]) && nid(a) == nid(b)
 }
 
 fn hex(v: &Value) -> Option<u32> {
@@ -709,9 +714,9 @@ fn tai_in(tai: &Value, info: &Value) -> bool {
         .as_array()
         .into_iter()
         .flatten()
-        .any(|t| same_plmn(&t["plmnId"], &tai["plmnId"]) && tac.is_some() && hex(&t["tac"]) == tac);
+        .any(|t| same_network(t, tai) && tac.is_some() && hex(&t["tac"]) == tac);
     let ranged = info["taiRangeList"].as_array().into_iter().flatten().any(|r| {
-        same_plmn(&r["plmnId"], &tai["plmnId"])
+        same_network(r, tai)
             && r["tacRangeList"].as_array().into_iter().flatten().any(|range| {
                 matches!((hex(&range["start"]), hex(&range["end"]), tac), (Some(a), Some(b), Some(t)) if (a..=b).contains(&t))
             })
@@ -779,6 +784,22 @@ fn json_param<T: DeserializeOwned + serde::Serialize>(
         Ok(other) => Ok(vec![other]),
         Err(e) => Err(invalid(name, &e.to_string())),
     }
+}
+
+/// The networks a query parameter names: PLMNs, or if `snpn` SNPNs.
+fn networks<T: DeserializeOwned + serde::Serialize>(
+    query: &HashMap<String, String>,
+    name: &str,
+    snpn: bool,
+) -> Result<Vec<PlmnDomain>, SbiError> {
+    json_param::<T>(query, name)?
+        .iter()
+        .map(|id| {
+            PlmnDomain::of_json(id)
+                .filter(|p| p.nid().is_some() == snpn)
+                .ok_or_else(|| invalid(name, "not a network's ID"))
+        })
+        .collect()
 }
 
 fn invalid(name: &str, reason: &str) -> SbiError {

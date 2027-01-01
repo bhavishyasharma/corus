@@ -88,7 +88,8 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     // Its own services' tokens are for producers of its PLMNs.
-    corus_sbi::interconnect::serves(config.plmn_list.iter().filter_map(interplmn::domain));
+    config.check()?;
+    corus_sbi::interconnect::serves(config.plmn_list.iter().filter_map(|p| p.domain()));
     let nrf = Arc::new(Nrf::new(config));
     tracing::info!(addr = %listener.local_addr()?, "NRF serving SBI");
     let watchdog = tokio::spawn(watch_heartbeats(nrf.clone()));

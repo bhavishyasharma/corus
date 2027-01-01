@@ -8,6 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use corus_sbi::interconnect::Plmn;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
@@ -260,7 +261,8 @@ pub use corus_sbi::nrf::nrf_api_root;
 /// its function's `managedNFProfile` (TS 28.541 `ManagedNFProfile`): the
 /// NF's `allowedNfTypes`, and each service's in `nfServiceList`, by its
 /// `serviceName`, with whether it requires OAuth 2.0 access tokens
-/// (`oauth2Required`, TS 33.501 §13.4.1). Every type must be a TS 29.510
+/// (`oauth2Required`, TS 33.501 §13.4.1); and the SNPNs that may use it
+/// (`allowedSNPNs`, each service's `allowedSnpns`). Every type must be a TS 29.510
 /// `NFType`; the services' allowed operations
 /// (`allowedOperationsPerNfType`, `allowedOperationsPerNfInstance`) must
 /// name their additional scopes ([`corus_sbi::scopes`]).
@@ -282,6 +284,14 @@ pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Poli
             })
             .collect()
     };
+    let snpns = |at: &str, v: Option<&Value>| -> Result<Option<Vec<Plmn>>, MnsError> {
+        let Some(v) = v else { return Ok(None) };
+        serde_json::from_value::<Vec<Plmn>>(v.clone())
+            .ok()
+            .filter(|l| l.iter().all(|p| p.nid.is_some() && p.domain().is_some()))
+            .map(Some)
+            .ok_or_else(|| bad(format!("{at} must be a list of SNPN IDs")))
+    };
     let mut policy = corus_sbi::authz::Policy::default();
     let Some(profile) = crate::attributes(function).get("managedNFProfile") else {
         return Ok(policy);
@@ -289,6 +299,7 @@ pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Poli
     if let Some(v) = profile.get("allowedNfTypes") {
         policy.nf = Some(types("allowedNfTypes", v)?);
     }
+    policy.snpns = snpns("allowedSNPNs", profile.get("allowedSNPNs"))?;
     for (key, service) in profile["nfServiceList"].as_object().into_iter().flatten() {
         let oauth2 = match service.get("oauth2Required") {
             None => false,
@@ -298,7 +309,11 @@ pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Poli
         let allowed = service.get("allowedNfTypes");
         let operations = corus_sbi::scopes::OperationRules::from_service(service)
             .map_err(|e| bad(format!("nfServiceList.{key}: {e}")))?;
-        if allowed.is_none() && !oauth2 && operations.is_none() {
+        let of_snpns = snpns(
+            &format!("nfServiceList.{key}.allowedSnpns"),
+            service.get("allowedSnpns"),
+        )?;
+        if allowed.is_none() && !oauth2 && operations.is_none() && of_snpns.is_none() {
             continue;
         }
         let name = service["serviceName"]
@@ -306,6 +321,9 @@ pub fn policy_of(function: &Map<String, Value>) -> Result<corus_sbi::authz::Poli
             .ok_or_else(|| bad(format!("nfServiceList.{key} needs its serviceName")))?;
         if oauth2 {
             policy.oauth2.insert(name.to_string());
+        }
+        if let Some(of_snpns) = of_snpns {
+            policy.service_snpns.insert(name.to_string(), of_snpns);
         }
         if let Some(operations) = operations {
             for (nf_type, scopes) in &operations.per_nf_type {
@@ -829,8 +847,8 @@ pub fn nrf_config(
 /// The PLMNs a function serves, whichever attribute has them: TS 28.541's
 /// `pLMNInfoList` (its `plmnId`s), `pLMNIdList` or `plmnId`, or the
 /// `plmnList` of the profile an NF without an IOC gives.
-fn plmns(attrs: &serde_json::Map<String, Value>) -> Vec<corus_sbi::interconnect::Plmn> {
-    let mut found: Vec<corus_sbi::interconnect::Plmn> = Vec::new();
+fn plmns(attrs: &serde_json::Map<String, Value>) -> Vec<Plmn> {
+    let mut found: Vec<Plmn> = Vec::new();
     for (name, value) in attrs {
         let ids: Vec<&Value> = match name.to_ascii_lowercase().as_str() {
             "plmninfolist" => value
@@ -1010,6 +1028,15 @@ mod tests {
             policy(serde_json::json!({ "nfInstanceID": "x" })).unwrap(),
             Default::default()
         );
+        let snpn = serde_json::json!({ "mcc": "999", "mnc": "70", "nid": "000007ed9d5" });
+        let p = policy(serde_json::json!({
+            "allowedSNPNs": [],
+            "nfServiceList": { "sdm": { "serviceName": "nudm-sdm", "allowedSnpns": [snpn] } },
+        }))
+        .unwrap();
+        assert_eq!((p.snpns, p.service_snpns["nudm-sdm"].len()), (Some(Vec::new()), 1));
+        let plmn = serde_json::json!({ "mcc": "999", "mnc": "70" });
+        assert!(policy(serde_json::json!({ "allowedSNPNs": [plmn] })).is_err());
         let refused = policy(serde_json::json!({ "allowedNfTypes": ["AMFF"] })).unwrap_err();
         assert!(refused.to_string().contains("AMFF"), "{refused}");
         assert!(policy(serde_json::json!({ "nfServiceList": { "x": { "allowedNfTypes": ["AMF"] } } })).is_err());

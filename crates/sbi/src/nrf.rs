@@ -160,6 +160,11 @@ pub fn nf_profile(nf_instance_id: Uuid, nf_type: &str, at: impl Into<Endpoint>, 
     }
     if let Some(fqdn) = inter_plmn {
         profile["interPlmnFqdn"] = json!(fqdn);
+        // An SNPN's NF says so (TS 29.510 §6.1.6.2.2); a PLMN's has the
+        // NRF's PLMNs if it does not.
+        if let Some(snpn) = crate::interconnect::PlmnDomain::of_fqdn(fqdn).filter(|p| p.nid().is_some()) {
+            profile["snpnList"] = json!([snpn.to_json()]);
+        }
     }
     let profile = serde_json::from_value(profile).expect("the profile fits the NFProfile model");
     with_policy(&profile)
@@ -175,18 +180,20 @@ pub fn with_policy(profile: &NfProfile) -> NfProfile {
 }
 
 /// Set a profile's (JSON) authorization attributes from this process's
-/// policy: `allowedNfTypes`, and each service's `allowedNfTypes`,
+/// policy: `allowedNfTypes` and `allowedSnpns`, its and each service's, and
 /// `oauth2Required` and allowed operations.
 pub fn apply_policy(doc: &mut Value) {
-    let policy = crate::authz::policy();
-    match policy.nf {
-        Some(types) => doc["allowedNfTypes"] = json!(types),
-        None => {
-            if let Some(o) = doc.as_object_mut() {
-                o.remove("allowedNfTypes");
-            }
+    /// Sets `name`, or without a value removes it.
+    fn set(doc: &mut Value, name: &str, value: Option<Value>) {
+        match (value, doc.as_object_mut()) {
+            (Some(value), Some(o)) => drop(o.insert(name.into(), value)),
+            (None, Some(o)) => drop(o.remove(name)),
+            (_, None) => {}
         }
     }
+    let policy = crate::authz::policy();
+    set(doc, "allowedNfTypes", policy.nf.map(|types| json!(types)));
+    set(doc, "allowedSnpns", policy.snpns.map(|snpns| json!(snpns)));
     let services = doc.get_mut("nfServices").and_then(Value::as_array_mut);
     for service in services.into_iter().flatten() {
         let name = service["serviceName"].as_str().unwrap_or_default().to_string();
@@ -194,19 +201,12 @@ pub fn apply_policy(doc: &mut Value) {
             Some(rules) => rules.to_service(service),
             None => crate::scopes::OperationRules::default().to_service(service),
         }
-        if policy.oauth2.contains(&name) {
-            service["oauth2Required"] = json!(true);
-        } else if let Some(o) = service.as_object_mut() {
-            o.remove("oauth2Required");
-        }
-        match crate::authz::service_allowed_nf_types(&name) {
-            Some(types) => service["allowedNfTypes"] = json!(types),
-            None => {
-                if let Some(o) = service.as_object_mut() {
-                    o.remove("allowedNfTypes");
-                }
-            }
-        }
+        let oauth2 = policy.oauth2.contains(&name).then_some(json!(true));
+        set(service, "oauth2Required", oauth2);
+        let types = crate::authz::service_allowed_nf_types(&name);
+        set(service, "allowedNfTypes", types.map(|types| json!(types)));
+        let snpns = policy.service_snpns.get(&name);
+        set(service, "allowedSnpns", snpns.map(|snpns| json!(snpns)));
     }
 }
 

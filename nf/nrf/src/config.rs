@@ -3,15 +3,16 @@
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 
-use corus_sbi_models::PlmnId;
+use corus_sbi::interconnect::Plmn;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
-    /// PLMNs this NRF serves. NFs that register without a `plmnList` are
-    /// taken to belong to these (TS 29.510 §6.1.6.2.2).
-    pub plmn_list: Vec<PlmnId>,
+    /// The PLMN IDs of the PLMN this NRF serves, or with NIDs the IDs of its
+    /// SNPN (ADR 0027). NFs that register without a `plmnList` or `snpnList`
+    /// are taken to belong to these (TS 29.510 §6.1.6.2.2).
+    pub plmn_list: Vec<Plmn>,
     pub sbi: SbiConfig,
     pub nf_management: NfManagementConfig,
     pub discovery: DiscoveryConfig,
@@ -23,7 +24,7 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PartnerNrf {
-    pub plmn: corus_sbi::interconnect::Plmn,
+    pub plmn: Plmn,
     /// Its apiRoot, by an FQDN that names its PLMN.
     pub api_root: String,
 }
@@ -91,6 +92,19 @@ impl Default for DiscoveryConfig {
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
+    }
+
+    /// Whether the NRF can run with it.
+    pub fn check(&self) -> anyhow::Result<()> {
+        for p in self.plmn_list.iter().chain(self.partners.iter().map(|p| &p.plmn)) {
+            anyhow::ensure!(p.domain().is_some(), "{p} is not a PLMN's or an SNPN's ID");
+        }
+        let snpns = self.plmn_list.iter().filter(|p| p.nid.is_some()).count();
+        anyhow::ensure!(
+            snpns == 0 || snpns == self.plmn_list.len(),
+            "an NRF is of a PLMN or of an SNPN, not both"
+        );
+        Ok(())
     }
 }
 

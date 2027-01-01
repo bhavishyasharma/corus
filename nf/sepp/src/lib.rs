@@ -438,7 +438,16 @@ fn with_sepp_info(
                 .collect::<Vec<_>>(),
         );
     }
-    let (snpns, plmns): (Vec<_>, Vec<_>) = plmns.into_iter().partition(|p| p.nid.is_some());
+    let (snpns, mut plmns): (Vec<_>, Vec<_>) = plmns.into_iter().partition(|p| p.nid.is_some());
+    // Without a list it would reach any PLMN: a dummy says none.
+    let none = config::Plmn {
+        mcc: "000".into(),
+        mnc: "00".into(),
+        nid: None,
+    };
+    if plmns.is_empty() && !snpns.is_empty() {
+        plmns.push(&none);
+    }
     for (name, networks) in [("remotePlmnList", plmns), ("remoteSnpnList", snpns)] {
         if !networks.is_empty() {
             info[name] = serde_json::json!(networks);

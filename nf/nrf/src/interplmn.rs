@@ -5,17 +5,22 @@
 //!   that reaches it (TS 29.500 §6.1.4.3.3).
 //! - From another PLMN: a requester whose PLMN is none of this NRF's sees
 //!   the NFs that other PLMNs may ([`view`]).
+//!
+//! A stand-alone non-public network and its credentials holder are two such
+//! networks (§4; ADR 0027): "PLMN" here is either, and an SNPN is named by
+//! parameters of its own ([`named`]).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use corus_sbi::client::SbiClient;
-use corus_sbi::interconnect::{ORIGINATING_NETWORK_ID, PlmnDomain, originating_plmn};
-use corus_sbi::nrf::{nrf_api_root, percent, sepp_api_root};
+use corus_sbi::interconnect::{
+    INTERPLMN_PURPOSE, ORIGINATING_NETWORK_ID, PlmnDomain, originating_plmn, purpose_between,
+};
+use corus_sbi::nrf::{in_plmn, nrf_api_root_in, percent, sepp_api_root};
 use corus_sbi::oauth::form_encode;
 use corus_sbi::{Cause, SbiError};
-use corus_sbi_models::PlmnId;
 use http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use serde_json::{Value, json};
 
@@ -25,13 +30,20 @@ use crate::Nrf;
 #[derive(Debug, Default)]
 pub struct Tokens(Mutex<HashMap<PlmnDomain, (String, Instant)>>);
 
-pub(crate) fn domain(plmn: &PlmnId) -> Option<PlmnDomain> {
-    PlmnDomain::new(&plmn.mcc, &plmn.mnc)
-}
-
-/// The domain of a PLMN ID in JSON.
-pub(crate) fn domain_of(plmn: &Value) -> Option<PlmnDomain> {
-    PlmnDomain::new(plmn["mcc"].as_str()?, plmn["mnc"].as_str()?)
+/// The networks that `doc` names in `plmns`, a list of PLMN IDs, and in
+/// `snpns`, one of SNPN IDs.
+pub(crate) fn named(doc: &Value, plmns: &str, snpns: &str) -> Vec<PlmnDomain> {
+    let list = |name: &str| {
+        doc[name]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(PlmnDomain::of_json)
+    };
+    list(plmns)
+        .filter(|p| p.nid().is_none())
+        .chain(list(snpns).filter(|p| p.nid().is_some()))
+        .collect()
 }
 
 /// An answer of another PLMN's NRF.
@@ -41,7 +53,12 @@ impl Nrf {
     /// Whether `plmn` is one this NRF serves. One without PLMNs knows of no
     /// others.
     pub(crate) fn is_own(&self, plmn: &PlmnDomain) -> bool {
-        self.config.plmn_list.is_empty() || self.config.plmn_list.iter().any(|p| domain(p).as_ref() == Some(plmn))
+        self.config.plmn_list.is_empty() || self.config.plmn_list.iter().any(|p| p.domain().as_ref() == Some(plmn))
+    }
+
+    /// Whether this NRF is an SNPN's.
+    fn is_snpns(&self) -> bool {
+        self.config.plmn_list.iter().any(|p| p.nid.is_some())
     }
 
     /// The other PLMN a request comes from, if it does: by
@@ -88,13 +105,7 @@ impl Nrf {
             .iter()
             .filter_map(|p| serde_json::to_value(p).ok())
             .filter(|p| p["nfType"] == "SEPP" && p["nfStatus"] == "REGISTERED")
-            .filter(|p| {
-                p["seppInfo"]["remotePlmnList"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|r| domain_of(r).as_ref() == Some(plmn))
-            })
+            .filter(|p| named(&p["seppInfo"], "remotePlmnList", "remoteSnpnList").contains(plmn))
             .collect();
         sepps.sort_by_key(|p| p["priority"].as_i64().unwrap_or(i64::MAX));
         sepps.iter().find_map(sepp_api_root)
@@ -112,10 +123,7 @@ impl Nrf {
             .iter()
             .find(|p| p.plmn.domain().as_ref() == Some(plmn))
             .map(|p| p.api_root.trim_end_matches('/').to_string())
-            .unwrap_or_else(|| {
-                let (mcc, mnc) = plmn.parts();
-                nrf_api_root(mcc, mnc)
-            })
+            .unwrap_or_else(|| nrf_api_root_in(&plmn.to_string()))
     }
 
     /// Send a request to the NRF of `plmn`.
@@ -142,10 +150,10 @@ impl Nrf {
             .with_scp(Some(&sepp));
         let mut headers: Vec<(HeaderName, String)> = Vec::new();
         if let Some(own) = self.config.plmn_list.first() {
-            headers.push((
-                HeaderName::from_static(ORIGINATING_NETWORK_ID),
-                format!("{}-{}", *own.mcc, *own.mnc),
-            ));
+            headers.push((HeaderName::from_static(ORIGINATING_NETWORK_ID), own.to_string()));
+            if let Some(purpose) = purpose_between(own, plmn, "NRF") {
+                headers.push((HeaderName::from_static(INTERPLMN_PURPOSE), purpose));
+            }
         }
         if let Some(token) = bearer {
             headers.push((header::AUTHORIZATION, format!("Bearer {token}")));
@@ -171,22 +179,32 @@ impl Nrf {
             .filter(|(k, _)| {
                 !matches!(
                     k.as_str(),
-                    "complete-profile" | "target-plmn-list" | "requester-plmn-list"
+                    "complete-profile"
+                        | "target-plmn-list"
+                        | "target-snpn"
+                        | "requester-plmn-list"
+                        | "requester-snpn-list"
                 )
             })
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect();
-        let (mcc, mnc) = plmn.parts();
+        // As the NF has it: 01 is not 001, for who compares them as text.
         let target = query
             .get("target-plmn-list")
+            .filter(|_| plmn.nid().is_none())
             .and_then(|l| serde_json::from_str::<Value>(l).ok())
-            .map_or_else(|| json!({ "mcc": mcc, "mnc": mnc }), |l| l[0].clone());
-        params.push(("target-plmn-list", json!([target]).to_string()));
+            .map(|l| ("target-plmn-list", json!([l[0]]).to_string()));
+        params.push(target.unwrap_or_else(|| in_plmn(plmn)));
+        let requesters = if self.is_snpns() {
+            "requester-snpn-list"
+        } else {
+            "requester-plmn-list"
+        };
         let requester = query
-            .get("requester-plmn-list")
+            .get(requesters)
             .cloned()
             .unwrap_or_else(|| json!(self.config.plmn_list).to_string());
-        params.push(("requester-plmn-list", requester));
+        params.push((requesters, requester));
         params.sort();
         let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={}", percent(v))).collect();
         let path = format!("{}/nf-instances?{}", crate::disc::BASE_PATH, query.join("&"));
@@ -260,12 +278,18 @@ impl Nrf {
     pub(crate) async fn token_in(&self, plmn: &PlmnDomain, form: &HashMap<String, String>) -> Result<Answer, SbiError> {
         let mut form = form.clone();
         if let Some(own) = self.config.plmn_list.first() {
-            form.entry("requesterPlmn".into())
-                .or_insert_with(|| json!(own).to_string());
+            let (name, id) = match own.nid {
+                Some(_) => ("requesterSnpnList", json!([own])),
+                None => ("requesterPlmn", json!(own)),
+            };
+            form.entry(name.into()).or_insert_with(|| id.to_string());
         }
-        let (mcc, mnc) = plmn.parts();
-        form.entry("targetPlmn".into())
-            .or_insert_with(|| json!({ "mcc": mcc, "mnc": mnc }).to_string());
+        let target = if plmn.nid().is_some() {
+            "targetSnpn"
+        } else {
+            "targetPlmn"
+        };
+        form.entry(target.into()).or_insert_with(|| plmn.to_json().to_string());
         let mut form: Vec<String> = form.iter().map(|(k, v)| format!("{k}={}", form_encode(v))).collect();
         form.sort();
         self.ask(
@@ -279,13 +303,44 @@ impl Nrf {
     }
 }
 
-/// Whether `doc` (a profile or a service) admits NFs of `plmn`
-/// (`allowedPlmns`, TS 29.510 §6.1.6.2.2: any without it).
-pub(crate) fn allows_plmn(doc: &Value, plmn: &PlmnDomain) -> bool {
-    match doc["allowedPlmns"].as_array() {
-        Some(allowed) if !allowed.is_empty() => allowed.iter().any(|p| domain_of(p).as_ref() == Some(plmn)),
-        _ => true,
+/// Whether an NF (`profile`), and its `service` if given, admit NFs of
+/// `plmn` (TS 29.510 §6.1.6.2.2, §6.1.6.2.3):
+///
+/// - a PLMN by `allowedPlmns`, which without one is any;
+/// - an SNPN by the service's `allowedSnpns`, else the NF's, which without
+///   either is none but the NF's own.
+pub(crate) fn admits(profile: &Value, service: Option<&Value>, plmn: &PlmnDomain) -> bool {
+    let listed = |list: &[Value]| list.iter().any(|p| PlmnDomain::of_json(p).as_ref() == Some(plmn));
+    if plmn.nid().is_none() {
+        return [Some(profile), service].into_iter().flatten().all(|doc| {
+            doc["allowedPlmns"]
+                .as_array()
+                .is_none_or(|allowed| allowed.is_empty() || listed(allowed))
+        });
     }
+    let allowed = service
+        .and_then(|s| s["allowedSnpns"].as_array())
+        .or_else(|| profile["allowedSnpns"].as_array());
+    [allowed, profile["snpnList"].as_array()]
+        .into_iter()
+        .flatten()
+        .any(|list| listed(list))
+}
+
+/// `profile` with the services it lets NFs of `plmn` use; false if it lets
+/// them use nothing.
+pub(crate) fn admit(profile: &mut Value, plmn: &PlmnDomain) -> bool {
+    let of = profile.clone();
+    let mut services = None;
+    if let Some(list) = profile.get_mut("nfServices").and_then(Value::as_array_mut) {
+        list.retain(|s| admits(&of, Some(s), plmn));
+        *services.get_or_insert(0) += list.len();
+    }
+    if let Some(map) = profile.get_mut("nfServiceList").and_then(Value::as_object_mut) {
+        map.retain(|_, s| admits(&of, Some(s), plmn));
+        *services.get_or_insert(0) += map.len();
+    }
+    services.map_or_else(|| admits(&of, None, plmn), |left| left > 0)
 }
 
 /// A profile as NFs of another PLMN, `plmn`, see it; false if they do not:
@@ -295,13 +350,13 @@ pub(crate) fn allows_plmn(doc: &Value, plmn: &PlmnDomain) -> bool {
 ///   (TS 29.510 §6.2.6.2.3 NOTE 3); no NRF, SCP or SEPP;
 /// - without IP addresses (§5.3.2.2.3), or this PLMN's own SCP domains.
 pub(crate) fn view(doc: &mut Value, plmn: &PlmnDomain) -> bool {
-    if matches!(doc["nfType"].as_str(), Some("NRF" | "SCP" | "SEPP")) || !allows_plmn(doc, plmn) {
+    if matches!(doc["nfType"].as_str(), Some("NRF" | "SCP" | "SEPP")) || !admit(doc, plmn) {
         return false;
     }
     let fqdn = doc["interPlmnFqdn"].as_str().map(str::to_string);
     let mut had = false;
     let mut left = 0;
-    let keep = |service: &Value| allows_plmn(service, plmn) && (fqdn.is_some() || service["interPlmnFqdn"].is_string());
+    let keep = |service: &Value| fqdn.is_some() || service["interPlmnFqdn"].is_string();
     if let Some(services) = doc.get_mut("nfServices").and_then(Value::as_array_mut) {
         had = true;
         services.retain(keep);
@@ -435,6 +490,21 @@ mod tests {
         assert_eq!(service["ipEndPoints"], json!([{ "port": 8443 }]));
         assert!(!seen.to_string().contains("10.0.0.1") && !seen.to_string().contains("internal"));
         assert!(seen["interPlmnFqdn"].is_null() && seen["scpDomains"].is_null());
+        // An SNPN only if a list has it, the service's before the NF's.
+        let snpn = PlmnDomain::snpn("999", "70", "000007ed9d5").unwrap();
+        let allowing = |of_nf: Value, of_service: Value| {
+            let mut doc = doc.clone();
+            doc["allowedSnpns"] = of_nf;
+            doc["nfServices"][0]["allowedSnpns"] = of_service;
+            view(&mut doc, &snpn)
+        };
+        let (it, other) = (
+            json!([snpn.to_json()]),
+            json!([{ "mcc": "999", "mnc": "70", "nid": "000007ed9d6" }]),
+        );
+        assert!(!allowing(Value::Null, Value::Null));
+        assert!(allowing(it.clone(), Value::Null) && allowing(Value::Null, it.clone()));
+        assert!(allowing(other.clone(), it.clone()) && !allowing(it, other));
         // A PLMN the service is not for; an NF that is not for other PLMNs.
         assert!(!view(&mut doc.clone(), &b));
         let mut inside = doc.clone();
