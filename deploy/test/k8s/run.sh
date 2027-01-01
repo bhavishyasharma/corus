@@ -1566,7 +1566,17 @@ if [ -n "${ATTACHED:-}" ] && [ -n "$KEPT" ]; then
   wait_for "the second UE went to CM-IDLE at the first AMF" set_ue_idle
 fi
 amf1=$(instance_id amf)
+# The UE stays idle until the AMF has gone: UERANSIM's gNB does not handle
+# the AMF Status Indication, and keeps a UE that has just reconnected (stray
+# uplink) as the gone AMF's, so that it can never connect again. A gNB would
+# take it to the other AMF (TS 23.501 §5.21.2.2.1).
+releasing=""
+if [ -n "$SET_UE" ]; then
+  while :; do release "$GNB2"; sleep 0.2; done &
+  releasing=$!
+fi
 "$HELM" uninstall amf -n vnf-amf --wait >/dev/null
+[ -z "$releasing" ] || { kill "$releasing"; wait "$releasing" 2>/dev/null || true; }
 k -n vnf-amf get configmap corus-amf-nrm >/dev/null 2>&1 && fail "the AMF's ConfigMap outlived its VNF instance"
 echo "uninstalling the first AMF removed its ConfigMap, and its managed objects with it"
 deregistered() { ! nrf "/nnrf-nfm/v1/nf-instances/$1" -sf -o /dev/null; }
