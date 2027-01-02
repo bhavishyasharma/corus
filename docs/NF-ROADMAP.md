@@ -204,6 +204,7 @@ When an NF lands, move it to "Done" with the commit, and update
 - **Changes elsewhere:** the AMF side is done (AMF-COMPLIANCE F5): it
   relays EAP to Nnssaaf_NSSAA and takes its re-authentication and
   revocation notifications.
+- **Design:** [ADR 0028](adr/0028-nssaaf.md).
 
 ## Services and exposure
 
