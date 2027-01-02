@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use super::{Network, Scratch, plmn};
+use super::{Network, Scratch};
 
 /// What it does to messages.
 #[derive(Clone, Default)]
@@ -116,7 +116,7 @@ impl Idle {
             ca,
             listener,
         } = self;
-        let cas = networks.map(|n| (vec![plmn(n.mnc).domain().unwrap()], n.ca.certificate()));
+        let cas = networks.map(|n| (vec![n.id().domain().unwrap()], n.ca.certificate()));
         let cas = cas.each_ref().map(|(p, c)| (p.clone(), c.as_str()));
         let mut anchors = PlmnAnchors::new(&cas).unwrap();
         let mut next: HashMap<_, _> = networks.map(|n| (n.fqdn(), (n.fqdn(), n.n32_port))).into();

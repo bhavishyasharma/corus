@@ -591,7 +591,7 @@ pub(crate) async fn served(
     withhold(resource, &mut doc, used);
     // Only NFs of the home network trace a subscriber (TS 29.503 table
     // 6.1.6.2.4-1).
-    let traced = !ue_update::roaming(plmn, supi);
+    let traced = plmn.is_none_or(|p| ue_update::at_home(udm.config.nid.as_deref(), p, supi));
     if resource == "trace-data" {
         let doc = match doc {
             Value::String(id) => Some(json!({ "sharedTraceDataId": id })),

@@ -596,6 +596,19 @@ async fn unsubscribe(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The network a subscription is for. Its `plmnId` has no NID (TS 29.503
+/// `SdmSubscription`): that is the one of the AMF that serves the UE, if
+/// their PLMN IDs are the same.
+async fn network_of(udm: &Udm, supi: &str, sdm: &Value) -> Result<Option<Value>, SbiError> {
+    let Some(plmn) = sdm.get("plmnId").filter(|p| !p.is_null()) else {
+        return Ok(None);
+    };
+    let amf = udm.udr.get(&format!("{supi}/context-data/amf-3gpp-access")).await?;
+    let serving = amf.as_ref().map(|amf| &amf["guami"]["plmnId"]);
+    let same = serving.filter(|s| s["mcc"] == plmn["mcc"] && s["mnc"] == plmn["mnc"]);
+    Ok(Some(same.unwrap_or(plmn).clone()))
+}
+
 /// Provisioned data `raw` of the UDR as the subscriber sees the SDM
 /// resource `name`, `None` if it has nothing for it; and the shared data
 /// combined with it.
@@ -606,12 +619,16 @@ async fn as_subscribed(
     name: &str,
     raw: Value,
 ) -> Result<(Option<Value>, Vec<String>), SbiError> {
-    let plmn = sdm.get("plmnId").filter(|p| !p.is_null());
     if name == NSSAI {
         let resolved = shared::resolve(udm, "am-data", raw).await?;
         return Ok((nssai_of(resolved.doc, used(sdm)), resolved.ids));
     }
     let resource = udr_resource(name).unwrap_or_default();
+    let plmn = match resource {
+        "am-data" | "trace-data" => network_of(udm, supi, sdm).await?,
+        _ => sdm.get("plmnId").filter(|p| !p.is_null()).cloned(),
+    };
+    let plmn = plmn.as_ref();
     let (doc, ids) = served(udm, supi, plmn, resource, raw, used(sdm)).await?;
     let Some(doc) = doc else {
         return Ok((None, ids));

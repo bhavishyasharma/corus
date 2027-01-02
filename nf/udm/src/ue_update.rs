@@ -114,17 +114,38 @@ pub async fn am_data(udm: &Udm, supi: &str, plmn: Option<&Value>, mut doc: Value
     doc
 }
 
-/// Whether the UE is served by a PLMN other than its home PLMN, which its
-/// IMSI starts with.
+/// Whether the UE roams: it is served by a PLMN other than its home PLMN.
+/// In an SNPN none does, also not with a credentials holder's subscription
+/// (TS 23.501 §5.30.2.9.3).
 pub(crate) fn roaming(plmn: Option<&Value>, supi: &str) -> bool {
-    let Some(plmn) = plmn else {
+    plmn.filter(|p| p["mcc"].is_string() && p["mnc"].is_string() && p["nid"].is_null())
+        .is_some_and(|p| !at_home(None, p, supi))
+}
+
+/// Whether `network` (`PlmnIdNid`) is the home network of `supi`, for a UDM
+/// with the NID `own`, if it is an SNPN's: an SNPN and the PLMN with its
+/// PLMN ID are others. An IMSI starts with its PLMN ID; the realm of an
+/// NAI may name it (TS 23.003 §28.2), and with another realm, no network is
+/// known as its home.
+pub(crate) fn at_home(own: Option<&str>, network: &Value, supi: &str) -> bool {
+    let (Some(mcc), Some(mnc)) = (network["mcc"].as_str(), network["mnc"].as_str()) else {
         return false;
     };
-    let (Some(mcc), Some(mnc)) = (plmn["mcc"].as_str(), plmn["mnc"].as_str()) else {
-        return false;
-    };
-    let imsi = supi.trim_start_matches("imsi-");
-    !imsi.starts_with(&format!("{mcc}{mnc}"))
+    same_nid(own, network["nid"].as_str())
+        && match supi.split_once('-') {
+            Some(("nai", nai)) => nai.rsplit_once('@').is_some_and(|(_, realm)| {
+                format!(".{realm}").ends_with(&format!(".mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org"))
+            }),
+            Some(("imsi", imsi)) => imsi.starts_with(&format!("{mcc}{mnc}")),
+            _ => false,
+        }
+}
+
+pub(crate) fn same_nid(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
 }
 
 /// 'No change of the "Operator Controlled PLMN Selector with Access
@@ -388,6 +409,19 @@ mod tests {
         assert!(!roaming(None, supi));
         assert!(!roaming(Some(&json!({ "mcc": "001", "mnc": "01" })), supi));
         assert!(roaming(Some(&json!({ "mcc": "001", "mnc": "02" })), supi));
+        let snpn = |mnc: &str| json!({ "mcc": "001", "mnc": mnc, "nid": "000007ed9d5" });
+        assert!(!roaming(Some(&snpn("02")), supi), "in an SNPN");
+        // At home in the one of both that the UDM is of.
+        let plmn = json!({ "mcc": "001", "mnc": "01" });
+        for (own, in_plmn, in_snpn) in [
+            (None, true, false),
+            (Some("000007ED9D5"), false, true),
+            (Some("000007ed9d6"), false, false),
+        ] {
+            assert_eq!(at_home(own, &plmn, supi), in_plmn);
+            assert_eq!(at_home(own, &snpn("01"), supi), in_snpn);
+            assert!(!at_home(own, &snpn("02"), supi));
+        }
     }
 
     #[test]

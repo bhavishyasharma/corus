@@ -415,6 +415,19 @@ pub fn speaks_for(headers: &http::HeaderMap, network: Option<&PlmnDomain>) -> bo
     origin.is_some() && origin.as_ref() == network
 }
 
+/// [`speaks_for`] a network of which only the PLMN ID is given, as in an
+/// SMF's registration at the UDM (TS 29.503 `SmfRegistration`): an SNPN
+/// speaks for its own PLMN ID.
+pub fn speaks_for_plmn_id(headers: &http::HeaderMap, plmn: Option<&PlmnDomain>) -> bool {
+    let Some(origin) = headers.get(ORIGINATING_NETWORK_ID) else {
+        return true;
+    };
+    let origin = origin.to_str().ok().and_then(originating_plmn);
+    origin
+        .zip(plmn)
+        .is_some_and(|(origin, plmn)| origin.has_plmn_id_of(plmn))
+}
+
 /// The PLMNs this process's NF serves, as configured ([`serves`]).
 static OWN: std::sync::RwLock<Vec<PlmnDomain>> = std::sync::RwLock::new(Vec::new());
 
@@ -491,14 +504,42 @@ impl Outside {
     }
 
     /// The home PLMN of a subscriber (SUPI or SUCI), if it is another that
-    /// a SEPP reaches.
+    /// a SEPP reaches. In an SNPN, it may be another SNPN that a SEPP
+    /// reaches, if no PLMN with that PLMN ID is.
     pub(crate) async fn home(&self, supi_or_suci: &str) -> Option<PlmnDomain> {
-        for plmn in homes(&self.own, supi_or_suci) {
-            if self.sepp(&plmn).await.is_some() {
-                return Some(plmn);
+        let plmns = homes(&self.own, supi_or_suci);
+        for plmn in &plmns {
+            if self.sepp(plmn).await.is_some() {
+                return Some(plmn.clone());
             }
         }
-        None
+        let by_plmn_id: Vec<PlmnDomain> = plmns.into_iter().filter(|p| p.nid().is_none()).collect();
+        if by_plmn_id.is_empty() || !self.own.iter().any(|o| o.nid().is_some()) {
+            return None;
+        }
+        let found = match self.nrf.discover_with("SEPP", &self.nf_type, &[], &[]).await {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(error = %e, "looking for SEPPs at the NRF failed");
+                return None;
+            }
+        };
+        let sepps: Vec<_> = found
+            .nf_instances
+            .iter()
+            .filter_map(|p| serde_json::to_value(p).ok())
+            .collect();
+        match &snpns_of(&sepps, &by_plmn_id)[..] {
+            [] => None,
+            [snpn] => Some(snpn.clone()),
+            several => {
+                tracing::warn!(
+                    ?several,
+                    "several SNPNs have a subscriber's PLMN ID: its home is not known"
+                );
+                None
+            }
+        }
     }
 
     /// The apiRoot of a SEPP that reaches `plmn`, if the NRF has one.
@@ -545,6 +586,21 @@ impl Outside {
         }
         None
     }
+}
+
+/// The SNPNs that `sepps` (`NFProfile`s) reach and that have the PLMN ID of
+/// one of `plmns`, each once: an IMSI says of an SNPN no more than that.
+fn snpns_of(sepps: &[serde_json::Value], plmns: &[PlmnDomain]) -> Vec<PlmnDomain> {
+    let mut found: Vec<PlmnDomain> = sepps
+        .iter()
+        .filter_map(|p| p["seppInfo"]["remoteSnpnList"].as_array())
+        .flatten()
+        .filter_map(PlmnDomain::of_json)
+        .filter(|snpn| plmns.iter().any(|p| snpn.has_plmn_id_of(p)))
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// What the home PLMN of a subscriber may be, if it is none of `own`: a
@@ -704,6 +760,33 @@ mod tests {
         assert!(speaks(Some("001-01-000007ed9d5"), snpn()));
         assert!(!speaks(Some("001-01"), snpn()), "the PLMN with its PLMN ID");
         assert!(!speaks(Some("001-01-000007ed9d5"), of("01")));
+        let by_id = |origin, network: Option<PlmnDomain>| speaks_for_plmn_id(&from(origin), network.as_ref());
+        assert!(by_id(None, None));
+        assert!(by_id(Some("001-01-000007ed9d5"), of("01")));
+        assert!(!by_id(Some("001-01-000007ed9d5"), of("02")));
+        assert!(by_id(Some("001-01"), of("01")));
+        assert!(!by_id(Some("001-01"), None));
+        assert!(!by_id(Some("nonsense"), of("01")));
+    }
+
+    /// An IMSI names an SNPN by its PLMN ID alone.
+    #[test]
+    fn snpns_by_plmn_id() {
+        let snpn = |mnc: &str, nid: &str| serde_json::json!({ "mcc": "999", "mnc": mnc, "nid": nid });
+        let sepp = |snpns: &[serde_json::Value]| serde_json::json!({ "seppInfo": { "remoteSnpnList": snpns } });
+        let (a, b) = (snpn("70", "000007ed9d5"), snpn("70", "000007ed9d6"));
+        let other = snpn("71", "000007ed9d5");
+        let wanted = [
+            PlmnDomain::new("999", "70").unwrap(),
+            PlmnDomain::new("999", "701").unwrap(),
+        ];
+        let found = |sepps: &[serde_json::Value]| snpns_of(sepps, &wanted);
+        let domain = |id: &serde_json::Value| PlmnDomain::of_json(id).unwrap();
+        // Of two SEPPs that reach the same.
+        let same = [sepp(&[a.clone(), other.clone()]), sepp(std::slice::from_ref(&a))];
+        assert_eq!(found(&same), [domain(&a)]);
+        assert_eq!(found(&[sepp(&[a.clone(), b.clone()])]), [domain(&a), domain(&b)]);
+        assert_eq!(found(&[sepp(&[other]), serde_json::json!({})]), []);
     }
 
     /// The certificate's PLMNs choose the roots: a partner's CA vouches for

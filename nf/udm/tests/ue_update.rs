@@ -138,6 +138,13 @@ async fn steering_of_roaming() {
     for field in ["sorInfo", "sorInfoExpectInd", "sorUpdateIndicatorList"] {
         assert!(home.get(field).is_none(), "{field} in the HPLMN");
     }
+    // Nor in an SNPN, where no UE roams (TS 23.501 §5.30.2.9.3).
+    let snpn = "%7B%22mcc%22%3A%22001%22%2C%22mnc%22%3A%2202%22%2C%22nid%22%3A%22000007ed9d5%22%7D";
+    let url = format!("{}/{SUPI}/am-data?plmn-id={snpn}", core.sdm);
+    let in_snpn = core.client.get::<Value>(&url).await.unwrap().body.unwrap();
+    for field in ["sorInfo", "sorInfoExpectInd", "sorUpdateIndicatorList"] {
+        assert!(in_snpn.get(field).is_none(), "{field} in an SNPN");
+    }
     assert!(core.asked().is_empty());
 
     // In a VPLMN: protected by the AUSF.

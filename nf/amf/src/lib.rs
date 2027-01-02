@@ -626,8 +626,13 @@ impl Amf {
     /// The H-SMF of a session of `supi` that does not break out here: the
     /// one configured for its home PLMN, or, for a UE of a PLMN that a SEPP
     /// reaches, one discovered there that serves the DNN in the slice (TS
-    /// 23.502 §4.3.2.2.3.3). `None` for the network's own subscribers.
+    /// 23.502 §4.3.2.2.3.3). `None` for the network's own subscribers, and
+    /// for all in an SNPN, where a credentials holder's UE does not roam
+    /// (TS 23.501 §5.30.2.9.3).
     async fn home_smf(&self, supi: &str, s_nssai: &SNssai, dnn: Option<&str>) -> anyhow::Result<Option<HomeSmf>> {
+        if self.config.guami.nid.is_some() {
+            return Ok(None);
+        }
         if let (Some(home), Some(_)) = (self.config.smf.home_smf(supi), dnn) {
             return Ok(Some(HomeSmf {
                 api_root: home.api_root.trim_end_matches('/').to_string(),

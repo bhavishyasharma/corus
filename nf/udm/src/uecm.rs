@@ -47,6 +47,7 @@ use serde_json::{Value, json};
 use crate::Udm;
 use crate::ee_events::{self, Happened};
 use crate::features::uecm as feature;
+use crate::ue_update;
 
 pub const BASE_PATH: &str = "/nudm-uecm/v1";
 
@@ -126,7 +127,11 @@ async fn register_smf(
         )
         .with_invalid_param("/pduSessionId", "differs from the URI"));
     }
-    from_its_plmn(&headers, &body["plmnId"])?;
+    // Its `plmnId` has no NID.
+    let plmn = PlmnDomain::of_json(&body["plmnId"]);
+    if !corus_sbi::interconnect::speaks_for_plmn_id(&headers, plmn.as_ref()) {
+        return Err(not_from(&body["plmnId"]));
+    }
     Features::negotiate(&mut body, feature::SUPPORTED);
     if udm.udr.get(&format!("{supi}/identity-data")).await?.is_none() {
         return Err(user_not_found(&supi));
@@ -479,10 +484,14 @@ fn from_its_plmn(headers: &HeaderMap, plmn: &Value) -> Result<(), SbiError> {
     if corus_sbi::interconnect::speaks_for(headers, PlmnDomain::of_json(plmn).as_ref()) {
         return Ok(());
     }
-    Err(SbiError::without_cause(
+    Err(not_from(plmn))
+}
+
+fn not_from(network: &Value) -> SbiError {
+    SbiError::without_cause(
         StatusCode::FORBIDDEN,
-        format!("the request does not come from the network {plmn}"),
-    ))
+        format!("the request does not come from the network {network}"),
+    )
 }
 
 /// Whether the subscription lets the UE register with this AMF (TS 29.503
@@ -514,26 +523,11 @@ async fn admit(udm: &Udm, supi: &str, registration: &Value, used: Features) -> R
         ));
     };
     if let Some(partners) = &udm.config.uecm.roaming_partners {
-        // Of an NAI, the PLMN that its realm names, if it does (TS 23.003
-        // §28.2); one with another realm has the home PLMN among the
-        // partners.
-        // An SNPN and the PLMN with its PLMN ID are others.
-        let same_nid = |own: Option<&str>| match (own, nid) {
-            (Some(own), Some(nid)) => own.eq_ignore_ascii_case(nid),
-            (own, nid) => own.is_none() && nid.is_none(),
-        };
-        let home = same_nid(udm.config.nid.as_deref())
-            && match supi.split_once('-') {
-                Some(("nai", nai)) => nai.rsplit_once('@').is_some_and(|(_, realm)| {
-                    format!(".{realm}").ends_with(&format!(".mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org"))
-                }),
-                Some(("imsi", imsi)) => imsi.starts_with(&format!("{mcc}{mnc}")),
-                _ => false,
-            };
+        let home = ue_update::at_home(udm.config.nid.as_deref(), plmn, supi);
         if !home
             && !partners
                 .iter()
-                .any(|p| p.mcc == mcc && p.mnc == mnc && same_nid(p.nid.as_deref()))
+                .any(|p| p.mcc == mcc && p.mnc == mnc && ue_update::same_nid(p.nid.as_deref(), nid))
         {
             return Err(forbidden(
                 "ROAMING_NOT_ALLOWED",
